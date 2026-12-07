@@ -1,0 +1,14 @@
+.build/
+.swift-cache/
+dist/
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+.DS_Store
+.test-data/
+client_secret*.json
+google-oauth-client.json
+google-accounts.json
+google-calendar-cache.json

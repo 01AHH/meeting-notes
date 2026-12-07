@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>local.meetingnotes.mac</string>
+    <key>CFBundleName</key><string>Meeting Notes</string>
+    <key>CFBundleDisplayName</key><string>Meeting Notes</string>
+    <key>CFBundleExecutable</key><string>MeetingNotes</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>CFBundleShortVersionString</key><string>1.0.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>15.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>Record your voice alongside meeting audio, or capture voice notes you start.</string>
+    <key>NSScreenCaptureUsageDescription</key><string>Capture meeting system audio. No screen frames are received or saved.</string>
+    <key>NSAudioCaptureUsageDescription</key><string>Capture system audio from the meeting you choose to record.</string>
+</dict></plist>

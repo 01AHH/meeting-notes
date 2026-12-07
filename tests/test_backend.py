@@ -1,0 +1,383 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import wave
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+import meeting_notes as app
+import agent_server as agent
+
+
+def analysis(title="Send launch brief"):
+    return {"summary": ["One", "Two", "Three", "Four", "Five"], "decisions": ["Ship on Monday"],
+            "enhanced_notes": "## Launch\nShip on Monday.", "action_items": [
+                {"title": title, "owner": "Arthur", "due_date": "2026-12-07", "evidence": "Arthur will send the launch brief."}]}
+
+
+class StorageTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.config = {"MEETING_NOTES_DIR": self.folder.name, "_env_path": "/test/.env"}
+        self.store = app.Store(self.config)
+        self.note = self.store.create("Planning", "meeting")
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def test_unique_names_and_path_confinement(self):
+        other = self.store.create("Same minute")
+        self.assertNotEqual(self.note["id"], other["id"])
+        self.assertRegex(other["id"], r"^\d{4}-\d{2}-\d{2}-\d{4}-\d+$")
+        for invalid in ("../private", "/etc/passwd", "2026-12-04-0900/../secret", None):
+            with self.assertRaises(app.AppError):
+                self.store.get(invalid)
+
+    def test_note_files_cover_one_note_only_and_reindex_drops_deleted_tasks(self):
+        other = self.store.create("Same minute")
+        self.store.add_task(self.note["id"], {"title": "Send deck"})
+        self.store.add_task(other["id"], {"title": "Book room"})
+        root = Path(self.folder.name)
+        (root / (self.note["id"] + ".wav")).write_bytes(b"audio")
+        (root / (self.note["id"] + ".mic.caf")).write_bytes(b"audio")
+        files = app.dispatch(self.config, "note-files", {"ids": [self.note["id"]]})[self.note["id"]]
+        names = sorted(Path(f).name for f in files)
+        self.assertEqual(names, sorted(self.note["id"] + suffix for suffix in (".json", ".md", ".wav", ".mic.caf")))
+        self.assertFalse(any(Path(f).name.startswith(other["id"]) for f in files), "Must not include a same-minute note's files")
+        for f in files:
+            Path(f).unlink()
+        app.dispatch(self.config, "reindex", {})
+        tasks = json.loads((root / "tasks.json").read_text())
+        self.assertEqual([t["title"] for t in tasks], ["Book room"])
+        with self.assertRaises(app.AppError):
+            app.dispatch(self.config, "note-files", {"ids": ["../secret"]})
+
+    def test_note_files_refuses_a_note_that_is_processing(self):
+        lock = Path(self.folder.name) / (self.note["id"] + ".processing.lock")
+        with lock.open("a") as handle:
+            app.fcntl.flock(handle, app.fcntl.LOCK_EX)
+            with self.assertRaises(app.AppError):
+                app.dispatch(self.config, "note-files", {"ids": [self.note["id"]]})
+
+    def test_calendar_context_is_saved_and_exported_without_calendar_writes(self):
+        event = {"event_id": "occurrence", "title": "Team planning", "start": "2026-12-04T09:00:00Z",
+                 "end": "2026-12-04T10:00:00Z", "calendar": "Work", "account": "Google"}
+        result = app.dispatch(self.config, "attach-event", {"id": self.note["id"], "calendar": event})
+        self.assertEqual(result["calendar"], event)
+        self.assertIn("Calendar: Work · Google", Path(result["markdown_path"]).read_text())
+        self.assertEqual(agent.call_tool(self.config, "get_meeting", {"note_id": self.note["id"]})["calendar"], event)
+
+    def test_complete_transcript_is_preserved_in_all_outputs(self):
+        transcript = "FULL TRANSCRIPT\n" + ("This entire conversation must remain available.\n" * 9000) + "FINAL SENTENCE"
+        note = self.store.save(self.note["id"], {"notes": "My original notes", "transcript": transcript})
+        self.assertEqual(self.store.get(note["id"])["transcript"], transcript)
+        self.assertIn(transcript, Path(note["markdown_path"]).read_text())
+        self.assertEqual(Path(note["original_transcript_path"]).read_text(), transcript)
+        result = agent.call_tool(self.config, "get_meeting", {"note_id": note["id"]})
+        self.assertEqual(result["transcript"], transcript)
+        self.assertEqual(result["original_transcript"], transcript)
+        self.store.save(note["id"], {"transcript": "A correction"})
+        self.assertEqual(Path(note["original_transcript_path"]).read_text(), transcript)
+
+    def test_summary_failure_preserves_transcript_and_retry_does_not_transcribe(self):
+        self.store.save(self.note["id"], {"notes": "Typed notes", "transcript": "Complete transcript"})
+        with patch.object(app, "synthesize", side_effect=app.AppError("Local model is not running")):
+            with self.assertRaises(app.AppError):
+                app.process_note(self.config, self.store, self.note["id"], {})
+        failed = self.store.get(self.note["id"])
+        self.assertEqual(failed["state"], "needs_attention")
+        self.assertEqual(failed["transcript"], "Complete transcript")
+        self.assertEqual(failed["notes"], "Typed notes")
+        with patch.object(app, "synthesize", return_value=analysis()), patch.object(app, "transcribe") as transcribe:
+            result = app.process_note(self.config, self.store, self.note["id"], {})
+            transcribe.assert_not_called()
+        self.assertEqual(result["state"], "ready")
+        self.assertEqual(len(result["summary"]), 5)
+        self.assertLess(app.markdown(result).index("## Summary"), app.markdown(result).index("## Full transcript"))
+
+    def test_editing_during_enhancement_preserves_new_notepad_and_task_status(self):
+        self.store.save(self.note["id"], {"notes": "Original"})
+        task = self.store.add_task(self.note["id"], {"title": "Send launch brief"})["tasks"][0]
+        def synthesize(config, note):
+            self.store.save(note["id"], {"notes": "Edited while AI was working"})
+            self.store.task(note["id"], task["id"], {"status": "done"})
+            return analysis()
+        with patch.object(app, "synthesize", side_effect=synthesize):
+            result = app.process_note(self.config, self.store, self.note["id"], {})
+        self.assertEqual(result["notes"], "Edited while AI was working")
+        self.assertEqual(result["tasks"][0]["id"], task["id"])
+        self.assertEqual(result["tasks"][0]["status"], "done")
+
+    def test_tasks_export_filters_updates_and_no_external_mutations(self):
+        task = self.store.add_task(self.note["id"], {"title": "Write the brief", "owner": "Arthur"})["tasks"][0]
+        self.store.task(self.note["id"], task["id"], {"status": "doing", "due_date": "2026-12-10"})
+        exported = json.loads((self.store.root / "tasks.json").read_text())
+        self.assertEqual(exported[0]["note_id"], self.note["id"])
+        self.assertEqual(exported[0]["status"], "doing")
+        self.assertEqual(len(agent.call_tool(self.config, "list_tasks", {"owner": "arthur"})["tasks"]), 1)
+        with self.assertRaises(app.AppError):
+            self.store.task(self.note["id"], task["id"], {"due_date": "2026-02-30"})
+        with self.assertRaises(app.AppError):
+            agent.call_tool(self.config, "set_task_status", {"note_id": self.note["id"], "task_id": task["id"], "status": "done"})
+        writable = {**self.config, "AGENT_ALLOW_WRITES": "true"}
+        with patch.object(app, "request") as request:
+            agent.call_tool(writable, "set_task_status", {"note_id": self.note["id"], "task_id": task["id"], "status": "done"})
+            request.assert_not_called()
+
+    def test_long_meeting_uses_every_chunk_and_keeps_last_task(self):
+        note = self.store.save(self.note["id"], {"transcript": "context " * 9000 + "LAST_TASK_MARKER"})
+        observed = []
+        def fake_llm(config, source):
+            observed.append(source)
+            result = analysis()
+            if "LAST_TASK_MARKER" in source.get("source_fragment", ""):
+                result["action_items"] = [{"title": "Last task", "owner": "Unassigned", "due_date": None, "evidence": "LAST_TASK_MARKER"}]
+            return result
+        with patch.object(app, "llm", side_effect=fake_llm):
+            result = app.synthesize(self.config, note)
+        self.assertTrue(any("LAST_TASK_MARKER" in x.get("source_fragment", "") for x in observed))
+        self.assertIn("Last task", [x["title"] for x in result["action_items"]])
+        self.assertTrue(self.store.get(note["id"])["transcript"].endswith("LAST_TASK_MARKER"))
+
+    def test_reenhancing_retains_manual_completed_tasks(self):
+        previous = [{"id": "task-1", "title": "Buy milk", "owner": "Me", "due_date": None, "status": "done"}]
+        self.assertEqual(app.merge_tasks(previous, []), previous)
+        merged = app.merge_tasks(previous, [{"title": "Buy milk!", "owner": "Me", "due_date": None, "evidence": "buy milk"}])
+        self.assertEqual(merged[0]["id"], "task-1")
+        self.assertEqual(merged[0]["status"], "done")
+
+
+class ConfigurationTests(unittest.TestCase):
+    def test_ai_setup_saves_locally_without_returning_keys_or_calling_provider(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / ".env"
+            path.write_text("# keep this comment\nMEETING_NOTES_DIR=" + folder + "/notes\nOFFLINE=true\nNOTION_TOKEN=keep-notion\n")
+            with patch.dict(os.environ, {}, clear=True), patch.object(app, "request") as request:
+                result = app.configure_ai(app.load_config(path), {"mode": "openai", "api_key": "sk-test-private-value"})
+                request.assert_not_called()
+                self.assertTrue(result["openai_configured"])
+                self.assertFalse(result["offline"])
+                self.assertEqual(result["llm"], "openai")
+                self.assertNotIn("sk-test-private-value", json.dumps(result))
+                saved = app.load_config(path)
+                self.assertEqual(saved["NOTION_TOKEN"], "keep-notion")
+                self.assertEqual(saved["OPENAI_API_KEY"], "sk-test-private-value")
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                app.configure_ai(saved, {"mode": "local"})
+                self.assertEqual(app.load_config(path)["LLM_PROVIDER"], "ollama")
+                self.assertIn("# keep this comment", path.read_text())
+
+    def test_cloud_setup_without_a_key_preserves_configuration(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / ".env"
+            path.write_text("OFFLINE=true\n")
+            config = {"_env_path": str(path)}
+            with self.assertRaises(app.AppError): app.configure_ai(config, {"mode": "groq"})
+            self.assertEqual(path.read_text(), "OFFLINE=true\n")
+
+    def test_env_is_data_not_shell_code_and_does_not_leak_keys(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / ".env"
+            path.write_text('OPENAI_API_KEY="secret-value"\nUSER_NAME=$(touch /tmp/never-run)\nOFFLINE=true\n')
+            with patch.dict(os.environ, {}, clear=True):
+                config = app.load_config(path)
+            self.assertEqual(config["USER_NAME"], "$(touch /tmp/never-run)")
+            status = app.status(config, app.Store({"MEETING_NOTES_DIR": folder}))
+            self.assertNotIn("secret-value", json.dumps(status))
+            self.assertEqual(status["transcription"], "local")
+
+    def test_provider_selection_and_explicit_local_override(self):
+        self.assertEqual(app.provider({"GROQ_API_KEY": "x"}, "TRANSCRIPTION"), "groq")
+        self.assertEqual(app.provider({"OPENAI_API_KEY": "x", "GROQ_API_KEY": "y"}, "LLM"), "openai")
+        self.assertEqual(app.provider({"TRANSCRIPTION_PROVIDER": "local", "OPENAI_API_KEY": "x"}, "TRANSCRIPTION"), "local")
+        with self.assertRaises(app.AppError):
+            app.provider({"OFFLINE": "true", "LLM_PROVIDER": "groq"}, "LLM")
+
+    def test_offline_guard_rejects_cloud_and_notions_before_network(self):
+        config = {"OFFLINE": "true", "NOTION_TOKEN": "secret"}
+        with patch.object(app.urllib.request, "build_opener") as opener:
+            for url in ("https://api.openai.com/v1", "https://evil.example", "http://127.0.0.1.evil.test", "http://user:pass@localhost"):
+                with self.assertRaises(app.AppError):
+                    app.request(config, url, {})
+            opener.assert_not_called()
+        with self.assertRaises(app.AppError):
+            app.Notion(config)
+        for url in ("http://127.0.0.1:11434", "http://localhost:8080/v1", "http://[::1]:11434"):
+            app.require_local_url(url)
+
+    def test_json_analysis_is_tidied_rather_than_rejected(self):
+        value = analysis()
+        value["action_items"][0]["due_date"] = "tomorrow maybe"
+        self.assertIsNone(app.validate_analysis(value)["action_items"][0]["due_date"])
+        value["summary"] = ["Only one", "No additional information recorded.", " "]
+        self.assertEqual(app.validate_analysis(value)["summary"], ["Only one"])
+        value["summary"] = [str(i) for i in range(8)]
+        self.assertEqual(len(app.validate_analysis(value)["summary"]), 5)
+        value["summary"] = []
+        self.assertEqual(len(app.validate_analysis(value)["summary"]), 1, "A short source still gets a one-line summary")
+        value["action_items"] = [{"title": ""}, "junk", {"title": "Send deck", "owner": None}]
+        self.assertEqual([t["title"] for t in app.validate_analysis(value)["action_items"]], ["Send deck"])
+        value["decisions"] = "not a list"
+        self.assertEqual(app.validate_analysis(value)["decisions"], [])
+        with self.assertRaises(app.AppError):
+            app.validate_analysis(["not", "an", "object"])
+
+    def test_chunk_join_preserves_content_without_duplicate_overlap(self):
+        self.assertEqual(app.join_transcripts(["We should ship the launch", "the launch next week."]), "We should ship the launch next week.")
+
+
+class AudioTests(unittest.TestCase):
+    def test_real_ffmpeg_import_retains_original_and_normalizes_audio(self):
+        try:
+            ffmpeg = app.binary({}, "FFMPEG_BIN", "ffmpeg")
+        except app.AppError:
+            self.skipTest("ffmpeg is not installed")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "voice source with spaces.wav"
+            app.run_process([ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.5", "-ar", "48000", "-ac", "2", str(source)])
+            config = {"MEETING_NOTES_DIR": str(root / "notes")}
+            store = app.Store(config)
+            note = store.create(kind="voice")
+            target = app.prepare_audio(config, store, note["id"], {"source": str(source)})
+            with wave.open(str(target)) as audio:
+                self.assertEqual(audio.getframerate(), 16000)
+                self.assertEqual(audio.getnchannels(), 1)
+                self.assertAlmostEqual(audio.getnframes() / 16000, 0.5, places=2)
+            self.assertEqual((store.root / (note["id"] + ".original.wav")).read_bytes(), source.read_bytes())
+
+    def test_real_ffmpeg_mixes_two_recovery_tracks(self):
+        try:
+            ffmpeg = app.binary({}, "FFMPEG_BIN", "ffmpeg")
+        except app.AppError:
+            self.skipTest("ffmpeg is not installed")
+        with tempfile.TemporaryDirectory() as folder:
+            config = {"MEETING_NOTES_DIR": folder}
+            store = app.Store(config)
+            note = store.create()
+            for track, tone in (("system", "440"), ("mic", "880")):
+                app.run_process([ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=" + tone + ":duration=0.5", "-c:a", "pcm_f32le", str(store.root / (note["id"] + "." + track + ".caf"))])
+            result = app.prepare_audio(config, store, note["id"], {})
+            with wave.open(str(result)) as audio:
+                self.assertGreater(audio.getnframes(), 7500)
+            self.assertTrue((store.root / (note["id"] + ".mic.caf")).exists())
+
+    def test_local_whisper_contract_uses_model_and_preserves_text(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            model = root / "ggml-medium.bin"
+            model.touch()
+            binary = root / "fake-whisper"
+            binary.write_text('#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\nargs=sys.argv\nassert "-otxt" in args\nassert "-m" in args\nPath(args[args.index("-of")+1]+".txt").write_text("All words including the last sentence.")\n')
+            binary.chmod(0o700)
+            text, engine = app.transcribe({"TRANSCRIPTION_PROVIDER": "local", "WHISPER_BIN": str(binary), "WHISPER_MODEL": str(model)}, root / "audio.wav")
+            self.assertEqual(text, "All words including the last sentence.")
+            self.assertIn("local", engine)
+
+
+class NotionTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.config = {"MEETING_NOTES_DIR": self.folder.name, "NOTION_TOKEN": "secret",
+                       "NOTION_PARENT_PAGE_ID": "11111111-1111-1111-1111-111111111111"}
+        self.store = app.Store(self.config)
+        self.note = self.store.create("Long meeting")
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def test_full_transcript_export_respects_notion_limits(self):
+        transcript = "BEGIN " + ("word " * 10000) + "THE END"
+        note = self.store.save(self.note["id"], {"transcript": transcript})
+        blocks = app.notion_blocks(note)
+        exported = []
+        for block in blocks:
+            for rich in block[block["type"]].get("rich_text", []):
+                text = rich["text"]["content"]
+                self.assertLessEqual(len(text), 1900)
+                exported.append(text)
+        self.assertIn(transcript, "".join(exported))
+
+    def test_sync_checkpoints_and_unchanged_note_is_not_duplicated(self):
+        self.store.save(self.note["id"], {"transcript": "A full transcript. " * 6000})
+        calls = []
+        def fake_call(client, method, path, payload=None):
+            calls.append((method, path, payload))
+            if path == "pages":
+                return {"id": "notion-page", "url": "https://notion.so/note"}
+            if payload and payload.get("children", [{}])[0].get("type") == "toggle":
+                return {"results": [{"id": "container"}]}
+            return {"results": []}
+        with patch.object(app.Notion, "call", fake_call):
+            result = app.sync_notion(self.config, self.store, self.note["id"])
+            count = len(calls)
+            app.sync_notion(self.config, self.store, self.note["id"])
+            self.assertEqual(len(calls), count)
+        self.assertEqual(result["notion"]["url"], "https://notion.so/note")
+        for _, _, payload in calls:
+            if payload and "children" in payload:
+                self.assertLessEqual(len(payload["children"]), 40)
+
+    def test_failed_export_resumes_after_last_completed_batch(self):
+        self.store.save(self.note["id"], {"transcript": "word " * 40000})
+        counter = [0]
+        def fake_call(client, method, path, payload=None):
+            if path == "pages":
+                return {"id": "notion-page", "url": "https://notion.so/note"}
+            if payload and payload.get("children", [{}])[0].get("type") == "toggle":
+                return {"results": [{"id": "container"}]}
+            counter[0] += 1
+            if counter[0] == 2:
+                raise app.AppError("Network unavailable")
+            return {"results": []}
+        with patch.object(app.Notion, "call", fake_call):
+            with self.assertRaises(app.AppError):
+                app.sync_notion(self.config, self.store, self.note["id"])
+            self.assertEqual(self.store.get(self.note["id"])["notion"]["offset"], 40)
+            app.sync_notion(self.config, self.store, self.note["id"])
+        self.assertIsNone(self.store.get(self.note["id"])["notion"]["pending_digest"])
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_real_stdio_process_negotiates_and_reads_full_note(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config = {"MEETING_NOTES_DIR": folder}
+            store = app.Store(config)
+            note = store.create("MCP test")
+            transcript = "complete words " * 6000 + "LAST WORD"
+            store.save(note["id"], {"transcript": transcript})
+            messages = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "get_meeting", "arguments": {"note_id": note["id"]}}},
+            ]
+            result = subprocess.run([sys.executable, str(Path(agent.__file__))],
+                input="\n".join(json.dumps(x) for x in messages) + "\n", capture_output=True, text=True,
+                env={**os.environ, "MEETING_NOTES_DIR": folder, "PYTHONDONTWRITEBYTECODE": "1"}, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            replies = [json.loads(line) for line in result.stdout.splitlines()]
+            self.assertEqual(len(replies), 3)
+            self.assertEqual(replies[0]["result"]["protocolVersion"], "2025-06-18")
+            names = [x["name"] for x in replies[1]["result"]["tools"]]
+            self.assertNotIn("set_task_status", names)
+            content = json.loads(replies[2]["result"]["content"][0]["text"])
+            self.assertEqual(content["transcript"], transcript)
+            self.assertEqual(content["original_transcript"], transcript)
+
+    def test_protocol_rejects_invalid_arguments_and_unknown_methods(self):
+        config = {}
+        response = agent.handle(config, {"jsonrpc": "2.0", "id": 1, "method": "arbitrary"})
+        self.assertEqual(response["error"]["code"], -32601)
+        with self.assertRaises(app.AppError):
+            agent.call_tool(config, "list_meetings", {"limit": 1000})
+        with self.assertRaises(app.AppError):
+            agent.call_tool(config, "list_tasks", {"status": "malicious"})
+
+
+if __name__ == "__main__":
+    unittest.main()
