@@ -10,6 +10,9 @@ final class AppModel: ObservableObject {
     @Published var status: AppStatus?
     @Published var recordingID: String?
     @Published var recordingStarted: Date?
+    /// Set while a recording is paused: how much had been recorded when it was paused.
+    @Published var pausedElapsed: TimeInterval?
+    var isPaused: Bool { pausedElapsed != nil }
     @Published var busy: Set<String> = []
     @Published var starting = false
     @Published var banner: String? { didSet { if banner != undoBanner { undoTrash = [] } } }
@@ -18,8 +21,9 @@ final class AppModel: ObservableObject {
     private var undoBanner: String?
     @Published var search = ""
     @Published var showAllTasks = false
-    @Published var calendarSettingsPresented = false
+    /// Settings is a page in the main window, like Tasks, not a separate window or sheet.
     @Published var settingsPresented = false
+    @Published var settingsSection: SettingsSection = .general
     @Published var onboardingPresented = !UserDefaults.standard.bool(forKey: "onboarding.completed")
     let calendar = CalendarMonitor()
     var openMainWindow: (() -> Void)?
@@ -125,9 +129,17 @@ final class AppModel: ObservableObject {
     /// Home is shown when no note is selected and the task inbox is closed.
     var showingHome: Bool { selectedID == nil && !showAllTasks }
 
+    func openSettings(_ section: SettingsSection? = nil) {
+        if let section { settingsSection = section }
+        settingsPresented = true
+        openMainWindow?()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     func goHome() {
         selectedID = nil
         showAllTasks = false
+        settingsPresented = false
         Task { await flush() }
     }
 
@@ -223,6 +235,7 @@ final class AppModel: ObservableObject {
     func select(_ id: String) {
         selectedID = id
         showAllTasks = false
+        settingsPresented = false
         Task { await flush() }
     }
 
@@ -235,6 +248,7 @@ final class AppModel: ObservableObject {
             notes.insert(note, at: 0)
             selectedID = note.id
             showAllTasks = false
+            settingsPresented = false
             return note
         } catch { banner = error.localizedDescription; return nil }
     }
@@ -269,7 +283,7 @@ final class AppModel: ObservableObject {
         } catch {
             let message = error.localizedDescription
             banner = NoteFormat.friendlyError(message).fix == .permissions
-                ? "macOS blocked recording. Allow Meeting Notes under Screen & System Audio Recording and Microphone, then try again."
+                ? "macOS blocked recording. Allow Microphone and System Audio Recording in Settings → Recording, then try again."
                 : "Recording couldn’t start: " + message
         }
     }
@@ -288,6 +302,26 @@ final class AppModel: ObservableObject {
         } catch { banner = error.localizedDescription }
     }
 
+    func pauseRecording() {
+        guard isRecording, !isPaused, let started = recordingStarted else { return }
+        capture.pause()
+        pausedElapsed = Date().timeIntervalSince(started)
+    }
+
+    func resumeRecording() {
+        guard isRecording, let elapsed = pausedElapsed else { return }
+        do {
+            try capture.resume()
+            recordingStarted = Date().addingTimeInterval(-elapsed)  // the timer carries on from where it paused
+            pausedElapsed = nil
+            banner = nil
+        } catch {
+            banner = "Recording couldn’t resume: " + error.localizedDescription
+        }
+    }
+
+    func togglePause() { if isPaused { resumeRecording() } else { pauseRecording() } }
+
     func stopRecording(process: Bool = true) async {
         guard let id = recordingID else { return }
         starting = true
@@ -295,6 +329,7 @@ final class AppModel: ObservableObject {
         do { try await capture.stop() } catch { banner = "Capture stopped: " + error.localizedDescription }
         recordingID = nil
         recordingStarted = nil
+        pausedElapsed = nil
         await flush()
         if process { await enhance(id, recording: true) }
         else { await refresh() }
@@ -499,8 +534,9 @@ final class AppModel: ObservableObject {
         banner = "Command copied. Paste it into Terminal to add your notes to Claude Code."
     }
 
-    func openPrivacySettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+    func openPrivacySettings(microphone: Bool = false) {
+        let pane = microphone ? "Privacy_Microphone" : "Privacy_AudioCapture"
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane) {
             NSWorkspace.shared.open(url)
         }
     }

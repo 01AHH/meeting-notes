@@ -11,7 +11,7 @@ import urllib.parse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "vendor"))
 from dateutil import rrule, tz
-from google_calendar import GoogleError, TokenVault, write_private, truth
+from google_calendar import GoogleError, TokenVault, meeting_link, write_private, truth
 
 
 def validate_url(value):
@@ -157,12 +157,14 @@ def parse_feed(source, calendar, now=None):
 
     result = []
     def append(uid, event, start, end):
-        if not now < start < horizon or canceled(event): return
+        if not (end > now and start < horizon) or canceled(event): return  # keep meetings in progress
         signature = uid + ":" + str(int(start.timestamp()))
         result.append({"id": hashlib.sha256(signature.encode()).hexdigest(), "title": text(value(event, "SUMMARY", "Upcoming meeting")),
             "start": start.astimezone(dt.timezone.utc).isoformat(timespec="seconds"),
             "end": end.astimezone(dt.timezone.utc).isoformat(timespec="seconds"),
-            "calendar_id": calendar["id"], "calendar": calendar["title"], "account": "Calendar links"})
+            "calendar_id": calendar["id"], "calendar": calendar["title"], "account": "Calendar links",
+            "meeting_url": meeting_link(value(event, "X-GOOGLE-CONFERENCE"), value(event, "URL"), text(value(event, "LOCATION")),
+                                        text(value(event, "DESCRIPTION")))})
 
     for uid, event in masters.items():
         if canceled(event): continue
@@ -185,7 +187,7 @@ def parse_feed(source, calendar, now=None):
             for date in dates.split(","):
                 parsed = date_value((params, date))
                 if isinstance(parsed, dt.datetime): rule_set.exdate(parsed)
-        for occurrence in rule_set.between(now, horizon, inc=True):
+        for occurrence in rule_set.between(now - length, horizon, inc=True):
             if (uid, int(occurrence.timestamp())) in exceptions: continue
             append(uid, event, occurrence, occurrence + length)
             if len(result) > 20000: raise GoogleError("This calendar has too many occurrences to process as a feed.")
@@ -206,9 +208,13 @@ class CalendarFeeds:
     def status(self):
         return [{"id": item["id"], "name": item["name"]} for item in self.google.read_json(self.metadata, [])]
 
+    # One colour per calendar link, in the order they were added, so meetings show which calendar they're from.
+    PALETTE = ("#f59e38", "#5b8def", "#a56be0", "#e0607e", "#2fa39a", "#c9a227")
+
     def choices(self):
-        return [{"id": item["id"], "title": item["name"], "account": "Calendar links", "color_hex": "#f59e38"}
-                for item in self.google.read_json(self.metadata, [])]
+        return [{"id": item["id"], "title": item["name"], "account": "Calendar links",
+                 "color_hex": self.PALETTE[index % len(self.PALETTE)]}
+                for index, item in enumerate(self.google.read_json(self.metadata, []))]
 
     def download(self, url, choice):
         validate_url(url)

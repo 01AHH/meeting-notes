@@ -10,6 +10,7 @@ import hmac
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import subprocess
@@ -42,6 +43,21 @@ def write_private(path, value):
     finally:
         if os.path.exists(name):
             os.unlink(name)
+
+
+MEETING_HOSTS = ("meet.google.com", "zoom.us", "teams.microsoft.com", "teams.live.com", "webex.com", "whereby.com", "around.co")
+MEETING_LINK = re.compile(r"https://[^\s<>\"'\\]+")
+
+
+def meeting_link(*sources):
+    """First https video-call link (Meet, Zoom, Teams, ...) in the given text, else None."""
+    for source in sources:
+        for match in MEETING_LINK.finditer(str(source or "")):
+            url = match.group(0).rstrip(").,;>")
+            host = (urllib.parse.urlsplit(url).hostname or "").casefold()
+            if any(host == h or host.endswith("." + h) for h in MEETING_HOSTS):
+                return url
+    return None
 
 
 def parse_date(value):
@@ -331,16 +347,19 @@ class GoogleCalendar:
         for row in rows:
             start = parse_date(row.get("start", {}).get("dateTime"))
             end = parse_date(row.get("end", {}).get("dateTime"))
-            if not start or not end or start <= now or row.get("status") == "cancelled":
+            if not start or not end or end <= now or row.get("status") == "cancelled":  # keep meetings in progress
                 continue
             if any(person.get("self") and person.get("responseStatus") == "declined" for person in row.get("attendees", [])):
                 continue
             external = row.get("iCalUID") or calendar["id"] + ":" + row["id"]
             key = external + ":" + str(int(start.timestamp()))
+            video = [point.get("uri") for point in (row.get("conferenceData") or {}).get("entryPoints", [])
+                     if point.get("entryPointType") == "video"]
             result.append({"id": hashlib.sha256(key.encode()).hexdigest(), "title": row.get("summary") or "Upcoming meeting",
                 "start": start.astimezone(dt.timezone.utc).isoformat(timespec="seconds"),
                 "end": end.astimezone(dt.timezone.utc).isoformat(timespec="seconds"), "calendar_id": calendar["id"],
-                "calendar": calendar["title"], "account": calendar["account"]})
+                "calendar": calendar["title"], "account": calendar["account"],
+                "meeting_url": meeting_link(row.get("hangoutLink"), *video, row.get("location"), row.get("description"))})
         return result
 
     def import_credentials(self, source):

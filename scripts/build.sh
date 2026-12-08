@@ -8,7 +8,7 @@ ARCH="$(uname -m)"
 swiftc -swift-version 5 -parse-as-library -O \
   -target "$ARCH-apple-macos15.0" \
   -module-cache-path "$PROJECT_DIR/.swift-cache" \
-  -framework AppKit -framework SwiftUI -framework AVFoundation -framework ScreenCaptureKit \
+  -framework AppKit -framework SwiftUI -framework AVFoundation -framework CoreAudio \
   Sources/MeetingNotes/*.swift -o "$APP/Contents/MacOS/MeetingNotes"
 swiftc -O -target "$ARCH-apple-macos15.0" -module-cache-path "$PROJECT_DIR/.swift-cache" \
   -framework Security backend/TokenVault.swift -o "$APP/Contents/MacOS/MeetingNotesTokenStore"

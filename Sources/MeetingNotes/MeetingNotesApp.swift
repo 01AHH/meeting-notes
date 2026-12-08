@@ -31,10 +31,15 @@ struct MeetingNotesApp: App {
                 Button("Import audio…") { model.chooseAudio() }.keyboardShortcut("o")
                 Button("Paste voice note / transcript") { model.pasteVoiceOrTranscript() }.keyboardShortcut("v", modifiers: [.command, .shift])
             }
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") { model.openSettings() }.keyboardShortcut(",")
+            }
             CommandMenu("Recording") {
                 Button(model.isRecording ? "Stop recording" : "Start recording") {
                     Task { if model.isRecording { await model.stopRecording() } else { await model.startRecording() } }
                 }.keyboardShortcut("r", modifiers: [.command, .shift]).disabled(model.starting)
+                Button(model.isPaused ? "Resume recording" : "Pause recording") { model.togglePause() }
+                    .disabled(!model.isRecording || model.starting)
                 Button("Record voice note") { Task { await model.startRecording(voiceOnly: true) } }.disabled(model.isRecording || model.starting)
             }
             CommandMenu("Getting Started") {
@@ -47,10 +52,9 @@ struct MeetingNotesApp: App {
         MenuBarExtra {
             TrayMenu().environmentObject(model)
         } label: {
-            Image(systemName: model.isRecording ? "record.circle.fill" : "waveform.badge.mic")
-                .symbolRenderingMode(.palette).foregroundStyle(model.isRecording ? .red : .primary)
+            Image(systemName: model.isPaused ? "pause.circle.fill" : model.isRecording ? "record.circle.fill" : "waveform.badge.mic")
+                .symbolRenderingMode(.palette).foregroundStyle(model.isRecording && !model.isPaused ? .red : .primary)
         }
-        Settings { SettingsPanel().environmentObject(model) }
     }
 }
 
@@ -59,7 +63,8 @@ struct TrayMenu: View {
     @Environment(\.openWindow) var openWindow
     var body: some View {
         if model.isRecording {
-            Text("Recording · " + (model.notes.first { $0.id == model.recordingID }?.title ?? "Meeting"))
+            Text((model.isPaused ? "Paused · " : "Recording · ") + (model.notes.first { $0.id == model.recordingID }?.title ?? "Meeting"))
+            Button(model.isPaused ? "Resume recording" : "Pause recording") { model.togglePause() }.disabled(model.starting)
             Button("Stop recording & process") { Task { await model.stopRecording() } }.disabled(model.starting)
         } else {
             Button("Start recording · system + mic") { Task { await model.startRecording() } }.disabled(model.starting)
@@ -80,7 +85,7 @@ struct TrayMenu: View {
         }
         Button("Calendar reminders…") {
             openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true)
-            model.calendarSettingsPresented = true
+            model.openSettings(.calendar)
         }
         Divider()
         Button("Quit Meeting Notes") { NSApp.terminate(nil) }

@@ -33,6 +33,22 @@ class FeedParserTests(unittest.TestCase):
                       URL.replace("calendar.google.com", "user:pass@calendar.google.com")):
             with self.assertRaises(google.GoogleError): feeds.validate_url(value)
 
+    def test_meetings_in_progress_stay_listed_until_they_end(self):
+        live = calendar(event(uid="live", start="20261203T233000Z", end="20261204T003000Z"))
+        self.assertEqual([e["title"] for e in feeds.parse_feed(live, CHOICE, NOW)], ["Planning"])
+        weekly = calendar(event(uid="weekly", start="20261126T233000Z", end="20261127T003000Z", extra="RRULE:FREQ=WEEKLY"))
+        self.assertEqual(feeds.parse_feed(weekly, CHOICE, NOW)[0]["start"], "2026-12-03T23:30:00+00:00")
+        ended = calendar(event(uid="ended", start="20261203T220000Z", end="20261203T230000Z"))
+        self.assertEqual(feeds.parse_feed(ended, CHOICE, NOW), [])
+
+    def test_meeting_link_comes_from_conference_or_description_only(self):
+        meet = feeds.parse_feed(calendar(event(extra="X-GOOGLE-CONFERENCE:https://meet.google.com/abc-defg-hij")), CHOICE, NOW)
+        self.assertEqual(meet[0]["meeting_url"], "https://meet.google.com/abc-defg-hij")
+        zoom = feeds.parse_feed(calendar(event(extra="DESCRIPTION:Agenda https://evil.test/x then https://acme.zoom.us/j/123?pwd=x\\nThanks")), CHOICE, NOW)
+        self.assertEqual(zoom[0]["meeting_url"], "https://acme.zoom.us/j/123?pwd=x")
+        self.assertIsNone(feeds.parse_feed(calendar(event(extra="LOCATION:https://meet.google.com.evil.test/x")), CHOICE, NOW)[0]["meeting_url"])
+        self.assertIsNone(google.meeting_link("http://meet.google.com/insecure"))
+
     def test_timed_event_is_normalized_and_full_title_retained(self):
         source = calendar(event(extra="DESCRIPTION:Private detail that should not enter the event cache"))
         result = feeds.parse_feed(source, CHOICE, NOW)

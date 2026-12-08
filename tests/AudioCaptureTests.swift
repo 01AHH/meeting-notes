@@ -57,6 +57,16 @@ struct AudioCaptureTests {
         try check(abs(samples[37000] - 0.6) < 0.001, "Second sound is not aligned")
         try check(abs(samples[47000]) < 0.0001, "Trailing silence is missing")
 
+        // Pause for an hour after 0.1s, then record 0.1s more: the hour is left out, not stored as silence.
+        let pausedFile = folder.appendingPathComponent("paused.caf")
+        let paused = AudioTrackWriter(url: pausedFile, epoch: 50)
+        try paused.append(sample(format: format, count: 4800, time: 50, value: 0.3))
+        paused.skip(3600)
+        try paused.append(sample(format: format, count: 4800, time: 3650.1, value: 0.7))
+        try paused.finish(at: 0.2)
+        let pausedAudio = try AVAudioFile(forReading: pausedFile)
+        try check(pausedAudio.length == 9600, "Paused time must be left out of the recording: \(pausedAudio.length)")
+
         let stereo = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!
         let stereoFile = folder.appendingPathComponent("stereo.caf")
         let stereoWriter = AudioTrackWriter(url: stereoFile, epoch: 10)
@@ -70,6 +80,6 @@ struct AudioCaptureTests {
         try stereoWriter.finish(at: 0.1)
         let stereoRecorded = try AVAudioFile(forReading: stereoFile)
         try check(stereoRecorded.length == 4410, "Stereo native-rate samples were lost")
-        print("PASS: audio alignment, leading/gap/trailing silence, native stereo sample rate, device-format recovery")
+        print("PASS: audio alignment, pause skips paused time, leading/gap/trailing silence, native stereo sample rate, device-format recovery")
     }
 }

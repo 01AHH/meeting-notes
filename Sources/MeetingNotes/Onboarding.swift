@@ -141,7 +141,7 @@ struct OnboardingView: View {
                 ReadinessRow(title: "Your microphone", detail: "Capture your side of the conversation.", ready: micAllowed)
                 ReadinessRow(title: "System audio", detail: "Capture the meeting audio playing on your Mac.", ready: systemAllowed)
             }.notesCard(padding: 24)
-            Text("macOS calls system audio access Screen & System Audio Recording. The app receives and saves audio only. Recording starts when you click Record.")
+            Text("macOS calls this System Audio Recording. Meeting Notes never sees your screen. Recording starts only when you click Record.")
                 .font(.system(size: 14)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 if !micAllowed || !systemAllowed {
@@ -235,13 +235,13 @@ struct OnboardingView: View {
     private func go(_ next: Step) { setupError = nil; step = next }
     private func refreshPermissions() {
         micAllowed = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-        systemAllowed = CGPreflightScreenCaptureAccess()
+        systemAllowed = SystemAudioAccess.status == .allowed
     }
     private func requestPermissions() {
         permissionRequesting = true
         Task {
             _ = await AVCaptureDevice.requestAccess(for: .audio)
-            _ = CGRequestScreenCaptureAccess()
+            _ = await SystemAudioAccess.request()
             refreshPermissions()
             permissionRequesting = false
         }

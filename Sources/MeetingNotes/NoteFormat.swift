@@ -89,7 +89,7 @@ enum NoteFormat {
             return ("No speech detected", "The recording seems to be silent or very short. Your audio and notes are kept.", .none)
         }
         if text.contains("no audio was captured") || text.contains("declined tcc") || text.contains("permission") {
-            return ("Recording permission needed", "macOS blocked audio capture. Allow Microphone and Screen & System Audio Recording for Meeting Notes, then try again.", .permissions)
+            return ("Recording permission needed", "macOS blocked audio capture. Allow Microphone and System Audio Recording for Meeting Notes in Settings → Recording, then try again.", .permissions)
         }
         if text.contains("invalid structure") || text.contains("wasn't notes") || text.contains("invalid task") {
             return ("The summary didn’t come out right", "This sometimes happens with local AI. Your transcript is safe, so try again.", .retry)

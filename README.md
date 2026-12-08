@@ -6,7 +6,7 @@ The interface now follows LiveWall's dark stage, restrained amber highlights, so
 
 ## What it does
 
-- Start/stop meeting recording from the menu bar or window. Captures system audio and your microphone through Apple's ScreenCaptureKit; no virtual audio driver. No screen frames are received or saved.
+- Start/stop meeting recording from the menu bar or window. Captures system audio with a Core Audio process tap and your microphone with AVAudioEngine; no virtual audio driver, and no screen access.
 - Record a voice note, import an audio file, drag audio into the window, or paste an audio file copied in Finder. Pasted transcript text works too. Audio inside another app may need to be exported as a file first.
 - Write notes while recording. The notepad autosaves, supports Markdown, undo, headings, lists, checklists, timestamps, **⌘B** bold, and **⌘I** italic.
 - On stop: mix audio to a 16 kHz mono WAV, transcribe with whisper.cpp medium or OpenAI/Groq, then extract up to five summary bullets, decisions, enhanced notes, and tasks with owners, due dates when explicit, and source quotes.
@@ -41,7 +41,7 @@ On first launch the app creates:
 
 Open **Settings → Edit .env** to edit it in TextEdit. It starts from [.env.example](.env.example). Save as plain text. Keys are read at the start of each operation; no restart needed. **Refresh configuration** updates the status display. Keys are never embedded into the app bundle or returned to agents.
 
-Grant **Microphone** and **Screen & System Audio Recording** access to **Meeting Notes** in **System Settings → Privacy & Security** when prompted. Depending on your macOS version, the latter may be called **Screen Recording**. Reopen the app if macOS asks you to. Both permissions are required for voice-only mode too, because it uses the same ScreenCaptureKit pipeline. Accessibility and camera access are not needed.
+Allow **Microphone** and **System Audio Recording Only** for **Meeting Notes** when prompted, or from **Settings → Recording** in the app. Voice notes need only the microphone. Screen recording, accessibility and camera access are not needed.
 
 macOS shows recording indicators; the app also shows a recording timer and a recording menu bar icon. The chosen display supplies the system-audio filter; only audio callbacks are registered. Use headphones to reduce echo when the microphone can hear your speakers. Protected/DRM audio may be unavailable. Device format changes stop capture and preserve the audio already saved.
 

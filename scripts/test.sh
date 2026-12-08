@@ -12,13 +12,13 @@ done
 mkdir -p .build .swift-cache
 swiftc -swift-version 5 -parse-as-library \
   -target "$(uname -m)-apple-macos15.0" -module-cache-path "$PROJECT_DIR/.swift-cache" \
-  -framework AppKit -framework AVFoundation -framework ScreenCaptureKit \
+  -framework AppKit -framework AVFoundation -framework CoreAudio \
   Sources/MeetingNotes/Errors.swift Sources/MeetingNotes/AudioCapture.swift tests/AudioCaptureTests.swift -o .build/audio-tests
 .build/audio-tests
 swiftc -swift-version 5 -parse-as-library \
   -target "$(uname -m)-apple-macos15.0" -module-cache-path "$PROJECT_DIR/.swift-cache" \
   -framework AppKit -framework SwiftUI \
-  Sources/MeetingNotes/Errors.swift Sources/MeetingNotes/Backend.swift Sources/MeetingNotes/CalendarMonitor.swift tests/CalendarTests.swift -o .build/calendar-tests
+  Sources/MeetingNotes/Errors.swift Sources/MeetingNotes/Backend.swift Sources/MeetingNotes/CalendarMonitor.swift Sources/MeetingNotes/Theme.swift Sources/MeetingNotes/NoteFormat.swift tests/CalendarTests.swift -o .build/calendar-tests
 .build/calendar-tests
 swiftc -swift-version 5 -parse-as-library \
   -target "$(uname -m)-apple-macos15.0" -module-cache-path "$PROJECT_DIR/.swift-cache" \

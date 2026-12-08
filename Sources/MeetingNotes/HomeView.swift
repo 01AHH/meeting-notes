@@ -13,17 +13,63 @@ struct TopBar<Leading: View, Trailing: View>: View {
             Spacer(minLength: 8)
             trailing
         }
-        .padding(.leading, 80).padding(.trailing, 14).frame(height: TopBarMetrics.height)
+        .padding(.leading, TopBarMetrics.leadingInset).padding(.trailing, 16).frame(height: TopBarMetrics.height)
         .background(WindowDragArea())
     }
 }
 
-enum TopBarMetrics { static let height: CGFloat = 34 }  // centres on the traffic lights
+enum TopBarMetrics {
+    /// A taller bar than macOS's default title bar, so nothing hugs the top edge. The traffic lights are moved to its centre.
+    static let height: CGFloat = 52
+    static let lightsX: CGFloat = 20
+    static let lightsSpacing: CGFloat = 20
+    static let leadingInset: CGFloat = 96  // clears the three traffic lights
+}
+
+/// Puts the close/minimise/zoom buttons in the vertical centre of the taller top bar (the same trick Electron's
+/// trafficLightPosition uses). macOS resets them on resize, full screen and focus, so it is reapplied then.
+@MainActor enum TrafficLights {
+    static func place(in window: NSWindow) {
+        let types: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+        guard !window.styleMask.contains(.fullScreen), let close = window.standardWindowButton(.closeButton),
+              let container = close.superview?.superview else { return }
+        let height = TopBarMetrics.height
+        var frame = container.frame
+        frame.size.height = height
+        frame.origin.y = window.frame.height - height
+        container.frame = frame
+        for (index, type) in types.enumerated() {
+            guard let button = window.standardWindowButton(type) else { continue }
+            button.setFrameOrigin(NSPoint(x: TopBarMetrics.lightsX + CGFloat(index) * TopBarMetrics.lightsSpacing,
+                                          y: ((height - button.frame.height) / 2).rounded()))
+        }
+    }
+}
 
 /// Lets an empty area of our own top bar move the window, and double-click to zoom, like a normal title bar.
 struct WindowDragArea: NSViewRepresentable {
     final class DragView: NSView {
+        private var observers: [NSObjectProtocol] = []
         override var mouseDownCanMoveWindow: Bool { true }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            observers.forEach(NotificationCenter.default.removeObserver)
+            observers = []
+            guard let window else { return }
+            let names: [Notification.Name] = [NSWindow.didResizeNotification, NSWindow.didEndLiveResizeNotification,
+                NSWindow.didExitFullScreenNotification, NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification]
+            observers = names.map { name in
+                NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak window] _ in
+                    MainActor.assumeIsolated { if let window { TrafficLights.place(in: window) } }
+                }
+            }
+            TrafficLights.place(in: window)
+            DispatchQueue.main.async { [weak window] in if let window { TrafficLights.place(in: window) } }
+        }
+        override func layout() {
+            super.layout()
+            if let window { TrafficLights.place(in: window) }
+        }
         override func mouseDown(with event: NSEvent) {
             if event.clickCount == 2 { window?.performZoom(nil) } else { window?.performDrag(with: event) }
         }
@@ -138,8 +184,9 @@ struct HomeView: View {
                 Button { Task { _ = await model.create() } } label: { Label("New note", systemImage: "plus") }
                     .buttonStyle(OutlinePill()).help("Open a blank notepad (⌘N)")
             }
+            ScrollViewReader { proxy in
             List {
-                if searching { searchField.homeRow(top: 14, bottom: 0) }
+                if searching { searchField.homeRow(top: 14, bottom: 0).id("search") }
                 if model.search.isEmpty {
                     Text("Coming up").font(NotesTheme.heading).frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 6).homeRow(top: 18, bottom: 14)
                     comingUp.homeRow(bottom: 18)
@@ -170,6 +217,11 @@ struct HomeView: View {
                 }
             }
             .listStyle(.plain).scrollContentBackground(.hidden)
+            // The list keeps its scroll position when the field is inserted, which would tuck it under the top bar.
+            .onChange(of: searching) { _, open in
+                if open { DispatchQueue.main.async { withAnimation(NotesTheme.spring) { proxy.scrollTo("search", anchor: .top) } } }
+            }
+            }
         }
         .onExitCommand { if searching { toggleSearch() } }
     }
@@ -194,8 +246,8 @@ struct HomeView: View {
             Button("Import audio…") { model.chooseAudio() }
             Button("Paste a transcript") { model.pasteVoiceOrTranscript() }
             Divider()
-            Button("Calendars & reminders…") { model.calendarSettingsPresented = true }
-            Button("Settings…") { model.settingsPresented = true }
+            Button("Calendars & reminders…") { model.openSettings(.calendar) }
+            Button("Settings…") { model.openSettings() }
             Button("Show notes folder") { model.revealFolder() }
             Picker("Appearance", selection: Binding(get: { Appearance.current }, set: { Appearance.apply($0) })) {
                 ForEach(Appearance.allCases) { Text($0.title).tag($0) }
@@ -213,11 +265,11 @@ struct HomeView: View {
         VStack(spacing: 0) {
             let meetings = calendar.nextUp(limit: 6)
             if let error = calendar.error, meetings.isEmpty {
-                message("Your calendar couldn’t load.", button: "Check calendars") { model.calendarSettingsPresented = true }
+                message("Your calendar couldn’t load.", button: "Check calendars") { model.openSettings(.calendar) }
                     .help(error)
             } else if !calendar.enabled || !calendar.hasAccess {
                 message("Connect your calendar to see meetings here and record them in one click.", button: "Connect") {
-                    model.calendarSettingsPresented = true
+                    model.openSettings(.calendar)
                 }
             } else if meetings.isEmpty {
                 message(calendar.loading ? "Checking your calendar…" : "Nothing in the next 7 days.", button: nil) {}
@@ -230,12 +282,31 @@ struct HomeView: View {
                             if index > 0 { DashedRule() }
                             dayBlock(group.day, group.meetings, now: context.date)
                         }
+                        if calendar.showsSources { DashedRule(); calendarKey(meetings) }
                     }
                 }
             }
         }
         .background(NotesTheme.raised, in: RoundedRectangle(cornerRadius: 18))
         .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(NotesTheme.line))
+    }
+
+    /// Which colour is which calendar, shown when meetings come from more than one.
+    private func calendarKey(_ meetings: [CalendarMeeting]) -> some View {
+        var seen = Set<String>()
+        let sources = meetings.compactMap { meeting -> (id: String, color: Color, name: String)? in
+            guard let id = meeting.calendarID, seen.insert(id).inserted, let source = calendar.source(of: meeting) else { return nil }
+            return (id, source.color, source.name)
+        }
+        return HStack(spacing: 18) {
+            ForEach(sources, id: \.id) { source in
+                HStack(spacing: 7) {
+                    RoundedRectangle(cornerRadius: 1.5).fill(source.color).frame(width: 3, height: 13)
+                    Text(source.name).font(.system(size: 12.5)).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+        }.padding(.horizontal, 20).padding(.vertical, 12)
     }
 
     private static func byDay(_ meetings: [CalendarMeeting]) -> [(day: Date, meetings: [CalendarMeeting])] {
@@ -270,16 +341,35 @@ struct HomeView: View {
         let soon = !live && minutes >= 0 && minutes < 15
         let range = NoteFormat.time(meeting.start) + " – " + NoteFormat.time(meeting.end)
         let when = live ? "Now · " + range : soon ? "In \(max(minutes, 1)) min · " + range : range
+        let source = calendar.source(of: meeting)
         return HStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 1.5).fill(NotesTheme.meeting).frame(width: 3)
+            RoundedRectangle(cornerRadius: 1.5).fill(source?.color ?? NotesTheme.meeting).frame(width: 3)
+                .help(source?.name ?? meeting.calendar)
             VStack(alignment: .leading, spacing: 3) {
                 Text(meeting.title.trimmingCharacters(in: .whitespaces).isEmpty ? "Untitled meeting" : meeting.title)
                     .font(.system(size: 15, weight: .medium)).lineLimit(1)
-                Text(when).font(.system(size: 13)).monospacedDigit()
+                Text(when).font(.system(size: 13)).monospacedDigit().lineLimit(1)
                     .foregroundStyle(live || soon ? NotesTheme.meeting : .secondary)
             }
             Spacer(minLength: 8)
-            if live || soon {
+            if (live || soon), meeting.joinURL != nil {
+                // Even after it has started: one click opens the call and a note that records it.
+                Button {
+                    calendar.join(meeting)
+                    if !model.isRecording && !model.starting { calendar.record(meeting) }
+                } label: {
+                    Label("Join & take notes", systemImage: "video.fill").labelStyle(.titleAndIcon)
+                }.buttonStyle(LightPill())
+                    .help("Open the " + meeting.joinService + " link and record this meeting")
+            } else if meeting.joinURL != nil {
+                Button { calendar.join(meeting) } label: {
+                    Label("Join", systemImage: "video.fill").labelStyle(.titleAndIcon)
+                }.buttonStyle(OutlinePill())
+                    .help("Open the " + meeting.joinService + " link")
+            }
+            if (live || soon), meeting.joinURL != nil {
+                EmptyView()
+            } else if live || soon {
                 Button("Start now") { calendar.record(meeting) }.buttonStyle(LightPill())
                     .disabled(model.isRecording || model.starting)
                     .help(model.isRecording ? "Stop the current recording first" : "Open a note for this meeting and start recording")

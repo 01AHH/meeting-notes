@@ -17,11 +17,30 @@ struct CalendarMeeting: Identifiable, Equatable, Decodable {
     let calendar: String
     let account: String
     var calendarID: String? = nil
+    var meetingURL: String? = nil
     enum CodingKeys: String, CodingKey {
         case id, title, start, end, calendar, account
         case calendarID = "calendar_id"
+        case meetingURL = "meeting_url"
     }
-    var reminderDate: Date { start.addingTimeInterval(-5 * 60) }
+
+    /// The video-call link, only if it is https.
+    var joinURL: URL? {
+        guard let meetingURL, let url = URL(string: meetingURL), url.scheme == "https", url.host != nil else { return nil }
+        return url
+    }
+
+    /// "Meet", "Zoom", "Teams" or "call", for button labels such as "Join Meet".
+    var joinService: String {
+        let host = joinURL?.host?.lowercased() ?? ""
+        if host.hasSuffix("meet.google.com") { return "Meet" }
+        if host.hasSuffix("zoom.us") { return "Zoom" }
+        if host.contains("teams.") { return "Teams" }
+        if host.hasSuffix("webex.com") { return "Webex" }
+        return "call"
+    }
+    var reminderDate: Date { reminderDate(lead: 5 * 60) }
+    func reminderDate(lead: TimeInterval) -> Date { start.addingTimeInterval(-lead) }
 
     /// Short start-time label for the Next up list: "in 12 min", "Today 3:30 pm", "Tomorrow 9:00 am", "Wed 10:00 am".
     func whenLabel(now: Date = Date(), calendar: Calendar = .current) -> String {
@@ -71,10 +90,14 @@ private struct GoogleRefresh: Decodable {
 }
 
 enum CalendarReminderPolicy {
-    static func due(_ meetings: [CalendarMeeting], now: Date, shown: Set<String>) -> [CalendarMeeting] {
+    /// A meeting that started up to this long ago still gets its popup, e.g. when the Mac wakes or the app opens late.
+    static let lateGrace: TimeInterval = 10 * 60
+
+    static func due(_ meetings: [CalendarMeeting], now: Date, shown: Set<String>, lead: TimeInterval = 5 * 60) -> [CalendarMeeting] {
         var seen = shown
         return meetings.sorted { $0.start < $1.start }.filter { meeting in
-            guard meeting.reminderDate <= now, meeting.start > now, !seen.contains(meeting.id) else { return false }
+            guard meeting.reminderDate(lead: lead) <= now, meeting.end > now, now < meeting.start.addingTimeInterval(lateGrace),
+                  !seen.contains(meeting.id) else { return false }
             seen.insert(meeting.id)
             return true
         }
@@ -93,6 +116,10 @@ final class CalendarMonitor: ObservableObject {
     @Published var feeds: [CalendarFeed] = []
     @Published var configured = false
     @Published var loading = false
+    /// Settings → Notifications: show the meeting popup at all, and how many minutes before the start.
+    @Published private(set) var remindersOn: Bool
+    @Published private(set) var reminderLead: Int
+    static let leadChoices = [1, 2, 5, 10]
     private let defaults: UserDefaults
     private var task: Task<Void, Never>?
     private var reminderTask: Task<Void, Never>?
@@ -109,15 +136,48 @@ final class CalendarMonitor: ObservableObject {
         enabled = defaults.bool(forKey: "googleCalendar.enabled")
         selected = Set(defaults.stringArray(forKey: "googleCalendar.selected") ?? [])
         shown = defaults.dictionary(forKey: "googleCalendar.shown") as? [String: Double] ?? [:]
+        remindersOn = defaults.object(forKey: "reminders.enabled") as? Bool ?? true
+        let lead = defaults.integer(forKey: "reminders.leadMinutes")
+        reminderLead = Self.leadChoices.contains(lead) ? lead : 5
     }
 
+    func setRemindersOn(_ value: Bool) {
+        remindersOn = value
+        defaults.set(value, forKey: "reminders.enabled")
+        if !value { queue = []; panel?.close(); panel = nil; activeReminder = nil; reminderTask?.cancel() }
+        evaluate()
+    }
+
+    func setReminderLead(_ minutes: Int) {
+        guard Self.leadChoices.contains(minutes) else { return }
+        reminderLead = minutes
+        defaults.set(minutes, forKey: "reminders.leadMinutes")
+        evaluate()
+    }
+
+    private var leadSeconds: TimeInterval { TimeInterval(reminderLead * 60) }
+
     var hasAccess: Bool { !accounts.isEmpty || !feeds.isEmpty }
+
+    /// The colour and name of the calendar a meeting came from, for telling calendars apart.
+    func source(of meeting: CalendarMeeting) -> (color: Color, name: String)? {
+        guard let item = calendars.first(where: { $0.id == meeting.calendarID }) else { return nil }
+        return (item.color, item.title)
+    }
+
+    /// True when meetings come from more than one calendar, so labelling them is worth it.
+    var showsSources: Bool { Set(upcoming.compactMap(\.calendarID)).count > 1 }
 
     /// The next few meetings from the selected calendars, soonest first.
     func nextUp(limit: Int = 3) -> [CalendarMeeting] { Array(upcoming.prefix(limit)) }
 
     /// Start recording a listed meeting, the same as the reminder popup's Record button.
     func record(_ meeting: CalendarMeeting) { onRecord?(meeting) }
+
+    /// Open the meeting's video call in the browser or its app.
+    func join(_ meeting: CalendarMeeting) {
+        if let url = meeting.joinURL { NSWorkspace.shared.open(url) }
+    }
 
     func start() {
         guard task == nil else { return }
@@ -264,7 +324,7 @@ final class CalendarMonitor: ObservableObject {
                 value = try await Backend.call("google-refresh", ["selected": Array(selected)])
             }
             calendars = value.calendars.map(\.choice).sorted { ($0.account + $0.title) < ($1.account + $1.title) }
-            upcoming = value.events.filter { $0.start > Date() && selected.contains($0.calendarID ?? "") }.sorted { $0.start < $1.start }
+            upcoming = value.events.filter { $0.end > Date() && selected.contains($0.calendarID ?? "") }.sorted { $0.start < $1.start }
             error = value.errors.isEmpty ? nil : value.errors.joined(separator: "\n")
             evaluate()
         } catch { self.error = error.localizedDescription + " Existing reminders may be stale." }
@@ -272,7 +332,7 @@ final class CalendarMonitor: ObservableObject {
 
     private func evaluate(at now: Date = Date()) {
         guard enabled else { return }
-        upcoming.removeAll { $0.start <= now }
+        upcoming.removeAll { $0.end <= now }  // in-progress meetings stay joinable
         if selected.isEmpty {
             upcoming = []
         }
@@ -282,7 +342,8 @@ final class CalendarMonitor: ObservableObject {
         if let active = activeReminder, !valid.contains(active.id) {
             panel?.close(); panel = nil; activeReminder = nil
         }
-        let due = CalendarReminderPolicy.due(upcoming, now: now, shown: Set(shown.keys))
+        guard remindersOn else { defaults.set(shown, forKey: "googleCalendar.shown"); return }
+        let due = CalendarReminderPolicy.due(upcoming, now: now, shown: Set(shown.keys), lead: leadSeconds)
         for meeting in due {
             shown[meeting.id] = meeting.start.timeIntervalSince1970
             queue.append(meeting)
@@ -294,8 +355,9 @@ final class CalendarMonitor: ObservableObject {
 
     private func scheduleNext(now: Date) {
         reminderTask?.cancel()
-        guard let next = upcoming.first(where: { $0.reminderDate > now && shown[$0.id] == nil }) else { return }
-        let seconds = max(0.05, next.reminderDate.timeIntervalSinceNow)
+        let lead = leadSeconds
+        guard let next = upcoming.first(where: { $0.reminderDate(lead: lead) > now && shown[$0.id] == nil }) else { return }
+        let seconds = max(0.05, next.reminderDate(lead: lead).timeIntervalSinceNow)
         reminderTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(seconds))
             guard !Task.isCancelled else { return }
@@ -307,29 +369,33 @@ final class CalendarMonitor: ObservableObject {
         guard panel == nil, !queue.isEmpty else { return }
         let meeting = queue.removeFirst()
         activeReminder = meeting
-        let content = MeetingReminderView(meeting: meeting, record: { [weak self] in
+        let content = MeetingReminderView(meeting: meeting, join: { [weak self] record in
+            self?.dismissReminder()
+            self?.join(meeting)
+            if record { self?.onRecord?(meeting) }
+        }, record: { [weak self] in
             self?.dismissReminder()
             self?.onRecord?(meeting)
         }, dismiss: { [weak self] in self?.dismissReminder() })
         let view = NSHostingView(rootView: content)
-        let size = NSSize(width: 210, height: 36)
+        let size = view.fittingSize
         let panel = ReminderPanel(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered, defer: false)
         panel.title = "Meeting reminder"
-        panel.appearance = NSAppearance(named: .darkAqua)
+        panel.appearance = NSApp.appearance
         panel.contentView = view
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        panel.hasShadow = false  // the card draws its own soft shadow
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.becomesKeyOnlyIfNeeded = true
         panel.worksWhenModal = true
         if let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }) ?? NSScreen.main {
-            panel.setFrameOrigin(NSPoint(x: screen.visibleFrame.maxX - size.width - 20,
-                                         y: screen.visibleFrame.maxY - size.height - 16))
+            panel.setFrameOrigin(NSPoint(x: screen.visibleFrame.maxX - size.width - 4,
+                                         y: screen.visibleFrame.maxY - size.height - 2))
         }
         self.panel = panel
         panel.orderFrontRegardless()
@@ -344,7 +410,8 @@ final class CalendarMonitor: ObservableObject {
 
     func showPreview() {
         let demo = CalendarMeeting(id: "preview", title: "Calendar reminder preview", start: Date().addingTimeInterval(300),
-            end: Date().addingTimeInterval(2100), calendar: "Preview · not a real event", account: "Local")
+            end: Date().addingTimeInterval(2100), calendar: "Preview · not a real event", account: "Local",
+            meetingURL: "https://meet.google.com/")
         queue.append(demo)
         showNext()
         // A deliberate preview can take focus for keyboard accessibility; real reminders do not.
@@ -356,21 +423,84 @@ private final class ReminderPanel: NSPanel {
     override var canBecomeKey: Bool { true }
 }
 
+/// Floating "meeting starting" card: colour bar, title and time, a Join & record split button, and a close badge.
 private struct MeetingReminderView: View {
     let meeting: CalendarMeeting
+    let join: (_ record: Bool) -> Void
     let record: () -> Void
     let dismiss: () -> Void
+    @State private var hovering = false
+
+    private var title: String {
+        meeting.title.trimmingCharacters(in: .whitespaces).isEmpty ? "Untitled meeting" : meeting.title
+    }
+
     var body: some View {
-        HStack(spacing: 9) {
-            Text(meeting.title).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .help(meeting.title + " · " + meeting.start.formatted(date: .omitted, time: .shortened) + " · " + meeting.calendar)
-            Button(action: record) { Image(systemName: "record.circle.fill").font(.system(size: 18)).foregroundStyle(.red) }
-                .buttonStyle(.plain).help("Record meeting").accessibilityLabel("Record meeting")
-            Button(action: dismiss) { Image(systemName: "xmark").font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary) }
-                .buttonStyle(.plain).help("Dismiss reminder").accessibilityLabel("Dismiss reminder")
-        }.padding(.horizontal, 10).frame(width: 210, height: 36)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.secondary.opacity(0.15), lineWidth: 0.5))
+        HStack(spacing: 14) {
+            RoundedRectangle(cornerRadius: 2).fill(NotesTheme.meeting).frame(width: 4, height: 40)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.system(size: 15, weight: .medium)).foregroundStyle(NotesTheme.ink)
+                    .lineLimit(1).truncationMode(.tail)
+                Text(NoteFormat.time(meeting.start) + " – " + NoteFormat.time(meeting.end))
+                    .font(.system(size: 13)).monospacedDigit().foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+                .help(title + " · " + meeting.calendar)
+            actions
+        }
+        .padding(.leading, 16).padding(.trailing, 10).padding(.vertical, 10)
+        .frame(width: 400)
+        .background(NotesTheme.raised, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(NotesTheme.line, lineWidth: 0.5))
+        .shadow(color: NotesTheme.shadow, radius: 14, y: 4)
+        .overlay(alignment: .topLeading) { closeButton.offset(x: -9, y: -9) }
+        .onHover { hovering = $0 }
+        .padding(.top, 12).padding(.leading, 12).padding(.trailing, 16).padding(.bottom, 22)
+    }
+
+    private var closeButton: some View {
+        Button(action: dismiss) {
+            Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(NotesTheme.ink.opacity(0.75))
+                .frame(width: 22, height: 22)
+                .background(NotesTheme.raised, in: Circle())
+                .overlay(Circle().strokeBorder(NotesTheme.line, lineWidth: 0.5))
+                .shadow(color: NotesTheme.shadow, radius: 3, y: 1)
+        }.buttonStyle(.plain).opacity(hovering ? 1 : 0.85)
+            .help("Dismiss").accessibilityLabel("Dismiss reminder")
+    }
+
+    @ViewBuilder private var actions: some View {
+        let hasLink = meeting.joinURL != nil
+        HStack(spacing: 0) {
+            Button { hasLink ? join(true) : record() } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: hasLink ? "video.fill" : "mic.fill")
+                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(NotesTheme.accent, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(hasLink ? "Join " + meeting.joinService : "Start recording")
+                            .font(.system(size: 14, weight: .medium)).foregroundStyle(NotesTheme.ink)
+                        Text(hasLink ? "& record" : "& take notes").lineLimit(1)
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                    }.fixedSize()
+                }.padding(.leading, 9).padding(.trailing, 12).frame(height: 50).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+                .help(hasLink ? "Open the call and record it in Meeting Notes" : "Open a note for this meeting and record")
+            if hasLink {
+                Rectangle().fill(NotesTheme.line).frame(width: 1, height: 50)
+                Menu {
+                    Button("Join without recording") { join(false) }
+                    Button("Record without joining") { record() }
+                    Divider()
+                    Button("Dismiss", action: dismiss)
+                } label: {
+                    Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+                        .frame(width: 34, height: 50).contentShape(Rectangle())
+                }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                    .help("More options").accessibilityLabel("More options")
+            }
+        }
+        .background(NotesTheme.raised, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(NotesTheme.ink.opacity(0.14), lineWidth: 1))
     }
 }

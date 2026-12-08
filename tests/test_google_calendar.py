@@ -93,7 +93,7 @@ class GoogleCalendarTests(unittest.TestCase):
     def test_event_filters_dates_and_stable_recurring_ids(self):
         calendar = {"id": "work:primary", "title": "Work", "account": "work@example.com"}
         rows = [self.event(), self.event(uid="next-occurrence", minutes=30), self.event(status="cancelled"),
-                self.event(start={"date": "2026-12-05"}), self.event(minutes=-1),
+                self.event(start={"date": "2026-12-05"}), self.event(minutes=-61),
                 self.event(attendees=[{"self": True, "responseStatus": "declined"}])]
         result = self.client.normalize(rows, calendar, self.now)
         self.assertEqual(len(result), 2)
@@ -103,6 +103,8 @@ class GoogleCalendarTests(unittest.TestCase):
         self.assertEqual(result[0]["id"], duplicate["id"])
         self.assertIsNotNone(google.parse_date(result[0]["start"]))
         self.assertNotIn("attendees", result[0])
+        live = self.client.normalize([self.event(uid="live", minutes=-20)], calendar, self.now)
+        self.assertEqual(len(live), 1, "A meeting in progress stays listed so it can still be joined")
 
     def test_pagination_continues_after_empty_page(self):
         self.http.side_effect = [{"items": [], "nextPageToken": "second"}, {"items": [{"id": "calendar"}]}]

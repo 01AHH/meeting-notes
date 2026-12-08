@@ -11,11 +11,12 @@ struct ContentView: View {
     @State private var dropTarget = false
 
     /// Record controls float at the bottom of Home, Tasks, any notepad that can still be recorded, and everywhere while recording.
-    private var showDock: Bool { model.isRecording || model.selected.map(model.canRecordInto) ?? true }
+    private var showDock: Bool { model.isRecording || (!model.settingsPresented && (model.selected.map(model.canRecordInto) ?? true)) }
 
     var body: some View {
         ZStack {
-            if model.showAllTasks { TaskInbox().transition(.opacity) }
+            if model.settingsPresented { SettingsPage(calendar: model.calendar).transition(.opacity) }
+            else if model.showAllTasks { TaskInbox().transition(.opacity) }
             else if let note = model.selected { NoteDetail(note: note).id(note.id).transition(.opacity) }
             else { HomeView(calendar: model.calendar).transition(.opacity) }
         }
@@ -37,6 +38,7 @@ struct ContentView: View {
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: model.selectedID)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: model.showAllTasks)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: model.settingsPresented)
         .animation(reduceMotion ? nil : NotesTheme.spring, value: model.isRecording)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: model.banner)
         .ignoresSafeArea(.container, edges: .top)
@@ -44,8 +46,6 @@ struct ContentView: View {
         
         .frame(minWidth: 460, minHeight: 560)
         .background(NotesTheme.background)
-        .sheet(isPresented: $model.settingsPresented) { SettingsPanel().environmentObject(model) }
-        .sheet(isPresented: $model.calendarSettingsPresented) { CalendarSettings(calendar: model.calendar) }
         .onDrop(of: [.fileURL], isTargeted: $dropTarget) { providers in
             guard let provider = providers.first else { return false }
             _ = provider.loadObject(ofClass: URL.self) { url, _ in
@@ -110,7 +110,7 @@ struct RecordDock: View {
         }
         .padding(.leading, 20).padding(.trailing, 7).frame(height: 54).frame(maxWidth: 620)
         .background(NotesTheme.raised, in: Capsule())
-        .overlay(Capsule().strokeBorder(model.isRecording ? Color.red.opacity(0.45) : NotesTheme.ink.opacity(0.13)))
+        .overlay(Capsule().strokeBorder(model.isRecording && !model.isPaused ? Color.red.opacity(0.45) : NotesTheme.ink.opacity(0.13)))
         .shadow(color: NotesTheme.shadow, radius: 20, y: 8)
     }
 
@@ -137,15 +137,29 @@ struct RecordDock: View {
         let note = model.notes.first { $0.id == model.recordingID }
         Button { if let id = model.recordingID { model.select(id) } } label: {
             HStack(spacing: 10) {
-                Circle().fill(.red).frame(width: 11, height: 11).opacity(pulse ? 0.35 : 1)
-                    .onAppear { if !reduceMotion { withAnimation(.easeInOut(duration: 0.9).repeatForever()) { pulse = true } } }
+                if model.isPaused {
+                    Image(systemName: "pause.fill").font(.system(size: 10)).foregroundStyle(.secondary).frame(width: 11, height: 11)
+                } else {
+                    Circle().fill(.red).frame(width: 11, height: 11).opacity(pulse ? 0.35 : 1)
+                        .onAppear { if !reduceMotion { withAnimation(.easeInOut(duration: 0.9).repeatForever()) { pulse = true } } }
+                }
                 Text(note.map { NoteFormat.displayTitle($0) } ?? "Recording").font(.system(size: 15, weight: .medium)).lineLimit(1)
-                if let started = model.recordingStarted {
+                if let paused = model.pausedElapsed {
+                    Text("Paused · " + Duration.seconds(paused).formatted(.time(pattern: paused >= 3600 ? .hourMinuteSecond : .minuteSecond)))
+                        .font(.system(size: 14)).monospacedDigit().foregroundStyle(NotesTheme.accent)
+                } else if let started = model.recordingStarted {
                     Text(started, style: .timer).font(.system(size: 14)).monospacedDigit().foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 6)
             }.frame(maxHeight: .infinity).contentShape(Rectangle())
         }.buttonStyle(.plain).help(model.selectedID == model.recordingID ? "Recording this note" : "Open this note")
+        Button { model.togglePause() } label: {
+            Image(systemName: model.isPaused ? "play.fill" : "pause.fill").font(.system(size: 14))
+                .foregroundStyle(model.isPaused ? NotesTheme.accent : NotesTheme.ink.opacity(0.8))
+                .frame(width: 40, height: 40).background(NotesTheme.ink.opacity(0.07), in: Circle()).contentShape(Circle())
+        }.buttonStyle(.plain).disabled(model.starting).keyboardShortcut("p", modifiers: [.command, .shift])
+            .help(model.isPaused ? "Resume recording into this note (⇧⌘P)" : "Pause recording. Nothing is recorded until you resume (⇧⌘P)")
+            .accessibilityLabel(model.isPaused ? "Resume recording" : "Pause recording")
         Button { Task { await model.stopRecording() } } label: {
             Label("Stop", systemImage: "stop.fill").font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
                 .padding(.horizontal, 16).frame(height: 40).background(Color.red.opacity(0.85), in: Capsule())
@@ -309,7 +323,7 @@ struct NoteDetail: View {
                 switch friendly.fix {
                 case .retry: Button("Try again") { Task { await model.enhance(note.id) } }.buttonStyle(.borderedProminent)
                 case .transcribe: Button("Transcribe") { Task { await model.enhance(note.id) } }.buttonStyle(.borderedProminent)
-                case .settings: Button("Open settings") { model.settingsPresented = true }
+                case .settings: Button("Open settings") { model.openSettings(.recording) }
                 case .permissions: Button("Open Privacy settings") { model.openPrivacySettings() }
                 case .none: EmptyView()
                 }
@@ -565,128 +579,6 @@ struct TaskInbox: View {
                         ContentUnavailableView("A clear head starts here", systemImage: "checklist", description: Text("Import a voice note or enhance a meeting to find your next steps."))
                     }
                 }.padding(.vertical, 8)
-            }
-        }
-    }
-}
-
-struct SettingsPanel: View {
-    @EnvironmentObject var model: AppModel
-    @Environment(\.dismiss) var dismiss
-    @State private var micAllowed = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-    @State private var screenAllowed = CGPreflightScreenCaptureAccess()
-    @State private var appearance = Appearance.current
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("Settings").font(.system(size: 24, weight: .bold))
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
-            }.padding(.bottom, 6)
-            Text("Everything is stored on this Mac. Nothing is uploaded unless you set up a cloud provider or send a note to Notion.")
-                .font(.system(size: 13)).foregroundStyle(.secondary).padding(.bottom, 18)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    group("Appearance") {
-                        Picker("Appearance", selection: $appearance) {
-                            ForEach(Appearance.allCases) { Text($0.title).tag($0) }
-                        }.pickerStyle(.segmented).labelsHidden().frame(width: 320)
-                            .onChange(of: appearance) { _, value in Appearance.apply(value) }
-                    }
-                    group("Recording") {
-                        check("Microphone", ok: micAllowed, fix: "Allow Meeting Notes in Privacy & Security → Microphone.")
-                        check("Meeting audio (Screen & System Audio Recording)", ok: screenAllowed,
-                              fix: "Allow Meeting Notes in Privacy & Security → Screen & System Audio Recording. Only audio is captured, never your screen.")
-                        if !micAllowed || !screenAllowed {
-                            Button("Open Privacy settings") { model.openPrivacySettings() }.padding(.top, 2)
-                        }
-                    }
-                    if let status = model.status {
-                        group("Transcription") {
-                            switch status.transcription {
-                            case "openai": check("OpenAI (cloud)", ok: status.openAIConfigured == true, fix: "Add your OpenAI API key.")
-                            case "groq": check("Groq (cloud)", ok: status.groqConfigured == true, fix: "Add your Groq API key.")
-                            default:
-                                check("On this Mac with Whisper", ok: status.whisper && status.whisperModel,
-                                      fix: status.whisper ? "The Whisper model is missing. Run scripts/download-model.sh." : "Install it: brew install whisper-cpp")
-                            }
-                            check("Audio converter (ffmpeg)", ok: status.ffmpeg, fix: "Install it: brew install ffmpeg")
-                        }
-                        group("Summaries & action items") {
-                            switch status.llm {
-                            case "openai": check("OpenAI (cloud)", ok: status.openAIConfigured == true, fix: "Add your OpenAI API key.")
-                            case "groq": check("Groq (cloud)", ok: status.groqConfigured == true, fix: "Add your Groq API key.")
-                            case "ollama": check("On this Mac with Ollama", ok: status.llmReady == true,
-                                                 fix: "Ollama isn’t running or the model isn’t downloaded. Run: brew services start ollama")
-                            default: check("On this Mac (local server)", ok: true, fix: "")
-                            }
-                        }
-                        group("Connections") {
-                            HStack {
-                                Label("Calendars & meeting reminders", systemImage: "calendar")
-                                Spacer()
-                                Button("Manage…") { dismiss(); model.calendarSettingsPresented = true }
-                            }
-                            HStack {
-                                Label(status.notionConfigured ? "Notion: connected" : "Notion: not set up", systemImage: "square.and.arrow.up")
-                                Spacer()
-                            }.foregroundStyle(status.notionConfigured ? .primary : .secondary)
-                            HStack {
-                                Label(model.claudeDesktopConnected ? "Claude: connected" : "Claude: let it read your notes and tasks",
-                                      systemImage: "sparkle")
-                                Spacer()
-                                Button(model.claudeDesktopConnected ? "Reconnect" : "Connect Claude Desktop") { model.connectClaudeDesktop() }
-                                Button("Copy Claude Code command") { model.copyClaudeCodeCommand() }
-                            }
-                            HStack {
-                                Label(model.chatGPTConnected ? "ChatGPT: connected (Mac app)" : "ChatGPT: let it read your notes and tasks",
-                                      systemImage: "bubble.left.and.text.bubble.right")
-                                Spacer()
-                                Button(model.chatGPTConnected ? "Reconnect" : "Connect ChatGPT") { model.connectChatGPT() }
-                            }
-                            Text("Read-only and local: the assistant reads notes, transcripts and tasks from this Mac. This app uploads nothing; the assistant sends what it reads to its own model. Works in the ChatGPT Mac app, not chatgpt.com.")
-                                .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        }
-                        group("Your files") {
-                            Text(status.directory).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
-                            HStack {
-                                Button("Show notes folder") { model.revealFolder() }
-                                Button("Edit advanced settings (.env)") { model.openConfig() }
-                                Button("Open README") {
-                                    if let url = Bundle.main.url(forResource: "README", withExtension: "md") { NSWorkspace.shared.open(url) }
-                                }
-                            }
-                        }
-                    } else {
-                        ProgressView("Checking setup…")
-                    }
-                }
-            }
-        }.padding(28).frame(width: 620, height: 640)
-            .task {
-                await model.refresh()
-                micAllowed = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-                screenAllowed = CGPreflightScreenCaptureAccess()
-            }
-    }
-
-    private func group<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 10) { content() }
-                .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                .background(NotesTheme.ink.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
-        }
-    }
-
-    private func check(_ title: String, ok: Bool, fix: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: ok ? "checkmark.circle.fill" : "xmark.circle.fill").foregroundStyle(ok ? .green : .orange)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 14))
-                if !ok && !fix.isEmpty { Text(fix).font(.system(size: 12)).foregroundStyle(.secondary).textSelection(.enabled) }
             }
         }
     }
