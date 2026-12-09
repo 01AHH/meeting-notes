@@ -217,7 +217,7 @@ struct NoteDetail: View {
             statusCard
 
             HStack(spacing: 4) {
-                ForEach(["Summary", "My notes", "Transcript"], id: \.self) { name in
+                ForEach(tabs, id: \.self) { name in
                     Button { tab = name } label: {
                         Text(name).font(.system(size: 13, weight: .medium))
                             .foregroundStyle(tab == name ? NotesTheme.ink : NotesTheme.ink.opacity(0.55))
@@ -239,6 +239,7 @@ struct NoteDetail: View {
             }.padding(.horizontal, 26).padding(.bottom, 6)
 
             switch tab {
+            case "Prep": prepTab
             case "My notes": notepad
             case "Transcript": transcript
             default: summary
@@ -250,9 +251,13 @@ struct NoteDetail: View {
         .onChange(of: note.summary.isEmpty) { _, empty in if !empty { tab = "Summary" } }
     }
 
+    private var hasPrep: Bool { note.calendar != nil || note.prep != nil || note.research != nil }
+    private var tabs: [String] { (hasPrep ? ["Prep"] : []) + ["Summary", "My notes", "Transcript"] }
+
     private var defaultTab: String {
         if recording { return "My notes" }
         if !note.summary.isEmpty { return "Summary" }
+        if hasPrep && note.transcript.isEmpty && note.notes.isEmpty { return "Prep" }
         if !note.transcript.isEmpty { return "Transcript" }
         return "My notes"
     }
@@ -383,6 +388,58 @@ struct NoteDetail: View {
                 Notepad(text: binding("transcript"), noteID: note.id + "-transcript")
             }
         }
+    }
+
+    // MARK: Prep
+
+    private var prepTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 26) {
+                if let research = note.research, !research.isEmpty {
+                    section("Background" + (note.researchBy.map { " · researched by " + $0 } ?? "")) {
+                        PrepText(text: research)
+                        researchButtons(again: true)
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Get background on who you’re meeting").font(.system(size: 15, weight: .semibold))
+                        Text("ChatGPT or Claude searches the web for each guest and their company (role, background, what they’re working on, recent news) and saves it here. Your summary uses it for names and context, never as something that was said.")
+                            .font(.system(size: 13)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        researchButtons(again: false)
+                    }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(accent.opacity(0.22)))
+                }
+                if let prep = note.prep, !prep.isEmpty {
+                    section("From your calendar and notes") { PrepText(text: prep) }
+                } else if busy {
+                    HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Preparing…").foregroundStyle(.secondary) }
+                }
+                HStack {
+                    Button { Task { await model.refreshPrep(note.id) } } label: { Label("Update from calendar", systemImage: "arrow.clockwise") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary).font(.system(size: 13)).disabled(busy)
+                        .help("Re-check who’s coming, the invite and your earlier notes with them")
+                }
+            }.font(.system(size: 15)).frame(maxWidth: 780, alignment: .leading).padding(32).frame(maxWidth: .infinity)
+        }
+    }
+
+    @ViewBuilder private func researchButtons(again: Bool) -> some View {
+        let available = AppModel.Assistant.allCases.filter { $0.appURL != nil }
+        HStack(spacing: 8) {
+            if available.isEmpty {
+                Text("Install ChatGPT or Claude to research guests.").font(.system(size: 13)).foregroundStyle(.secondary)
+            }
+            ForEach(Array(available.enumerated()), id: \.element) { index, assistant in
+                let label = (again ? "Research again with " : "Research with ") + assistant.rawValue
+                if index == 0 && !again {
+                    Button(label) { model.research(note, with: assistant) }.buttonStyle(.borderedProminent)
+                } else {
+                    Button(label) { model.research(note, with: assistant) }.buttonStyle(.bordered)
+                }
+            }
+        }.controlSize(again ? .small : .regular).padding(.top, 4)
+            .help("Copies a short request and opens the app. It searches the web and saves the result here.")
     }
 
     private var summary: some View {
@@ -581,5 +638,37 @@ struct TaskInbox: View {
                 }.padding(.vertical, 8)
             }
         }
+    }
+}
+
+/// Prep and research Markdown: headings, bullets and links. Only https links are clickable.
+struct PrepText: View {
+    let text: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(text.components(separatedBy: "\n").enumerated()), id: \.offset) { _, raw in
+                let line = raw.trimmingCharacters(in: .whitespaces)
+                if line.isEmpty {
+                    Color.clear.frame(height: 4)
+                } else if line.hasPrefix("#") {
+                    Text(Self.inline(String(line.drop { $0 == "#" }).trimmingCharacters(in: .whitespaces)))
+                        .font(.system(size: 15, weight: .semibold)).padding(.top, 4)
+                } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
+                    HStack(alignment: .top, spacing: 10) {
+                        Circle().fill(NotesTheme.accent).frame(width: 5, height: 5).padding(.top, 8)
+                        Text(Self.inline(String(line.dropFirst(2)))).fixedSize(horizontal: false, vertical: true)
+                    }
+                } else {
+                    Text(Self.inline(line)).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    static func inline(_ line: String) -> AttributedString {
+        var value = (try? AttributedString(markdown: line, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+            ?? AttributedString(line)
+        for run in value.runs where run.link != nil && run.link?.scheme != "https" { value[run.range].link = nil }
+        return value
     }
 }

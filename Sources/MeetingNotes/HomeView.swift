@@ -159,7 +159,9 @@ struct HomeView: View {
     private var attention: [MeetingNote] {
         model.notes.filter { note in
             guard model.recordingID != note.id, !model.busy.contains(note.id) else { return false }
-            return note.error != nil
+            // "No speech was detected" is information, not something to fix: it shows on the note, not up here.
+            guard let error = note.error else { return false }
+            return !error.lowercased().contains("no speech")
         }
     }
     private struct Day: Identifiable { let id: String; var notes: [MeetingNote] }
@@ -347,35 +349,41 @@ struct HomeView: View {
                 .help(source?.name ?? meeting.calendar)
             VStack(alignment: .leading, spacing: 3) {
                 Text(meeting.title.trimmingCharacters(in: .whitespaces).isEmpty ? "Untitled meeting" : meeting.title)
-                    .font(.system(size: 15, weight: .medium)).lineLimit(1)
+                    .font(.system(size: 15, weight: .medium)).lineLimit(1).help(meeting.title)
                 Text(when).font(.system(size: 13)).monospacedDigit().lineLimit(1)
                     .foregroundStyle(live || soon ? NotesTheme.meeting : .secondary)
-            }
+            }.layoutPriority(1)  // the title and time get the room; the buttons stay compact
             Spacer(minLength: 8)
-            if (live || soon), meeting.joinURL != nil {
-                // Even after it has started: one click opens the call and a note that records it.
-                Button {
-                    calendar.join(meeting)
-                    if !model.isRecording && !model.starting { calendar.record(meeting) }
-                } label: {
-                    Label("Join & take notes", systemImage: "video.fill").labelStyle(.titleAndIcon)
-                }.buttonStyle(LightPill())
-                    .help("Open the " + meeting.joinService + " link and record this meeting")
-            } else if meeting.joinURL != nil {
-                Button { calendar.join(meeting) } label: {
-                    Label("Join", systemImage: "video.fill").labelStyle(.titleAndIcon)
-                }.buttonStyle(OutlinePill())
-                    .help("Open the " + meeting.joinService + " link")
-            }
-            if (live || soon), meeting.joinURL != nil {
-                EmptyView()
-            } else if live || soon {
-                Button("Start now") { calendar.record(meeting) }.buttonStyle(LightPill())
-                    .disabled(model.isRecording || model.starting)
-                    .help(model.isRecording ? "Stop the current recording first" : "Open a note for this meeting and start recording")
-            } else {
-                HoverRecordButton { calendar.record(meeting) }.disabled(model.isRecording || model.starting)
-            }
+            // Small icon buttons, plus one labelled button for what matters right now.
+            HStack(spacing: 6) {
+                let prepped = model.note(for: meeting)?.research != nil
+                IconAction(symbol: prepped ? "checkmark" : "person.text.rectangle", highlighted: prepped,
+                           help: prepped ? "Open your prep for this meeting"
+                                         : "Prep: who’s coming, earlier notes with them, and web research by ChatGPT or Claude") {
+                    Task { await model.prepare(meeting) }
+                }
+                if (live || soon), meeting.joinURL != nil {
+                    // Even after it has started: one click opens the call and a note that records it.
+                    Button {
+                        calendar.join(meeting)
+                        if !model.isRecording && !model.starting { calendar.record(meeting) }
+                    } label: {
+                        Label("Join & record", systemImage: "video.fill").labelStyle(.titleAndIcon)
+                    }.buttonStyle(LightPill())
+                        .help("Open the " + meeting.joinService + " link and take notes on this meeting")
+                } else if meeting.joinURL != nil {
+                    IconAction(symbol: "video", help: "Join on " + meeting.joinService) { calendar.join(meeting) }
+                }
+                if live || soon {
+                    if meeting.joinURL == nil {
+                        Button("Start now") { calendar.record(meeting) }.buttonStyle(LightPill())
+                            .disabled(model.isRecording || model.starting)
+                            .help(model.isRecording ? "Stop the current recording first" : "Open a note for this meeting and start recording")
+                    }
+                } else {
+                    HoverRecordButton { calendar.record(meeting) }.disabled(model.isRecording || model.starting)
+                }
+            }.fixedSize()
         }.fixedSize(horizontal: false, vertical: true)
             .help(meeting.calendar)
     }
@@ -414,6 +422,25 @@ struct HomeView: View {
 }
 
 /// Record icon that's faint until hovered, so the calendar card stays calm.
+/// A round icon-only button for secondary actions in a meeting row (prep, join).
+struct IconAction: View {
+    let symbol: String
+    var highlighted = false
+    let help: String
+    let action: () -> Void
+    @State private var hovered = false
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 13, weight: .medium))
+                .foregroundStyle(highlighted ? NotesTheme.accent : NotesTheme.ink.opacity(hovered ? 0.9 : 0.65))
+                .frame(width: 32, height: 32)
+                .background(highlighted ? NotesTheme.accent.opacity(0.12) : NotesTheme.ink.opacity(hovered ? 0.08 : 0.04), in: Circle())
+                .overlay(Circle().strokeBorder(highlighted ? NotesTheme.accent.opacity(0.35) : NotesTheme.ink.opacity(0.12)))
+                .contentShape(Circle())
+        }.buttonStyle(.plain).onHover { hovered = $0 }.help(help).accessibilityLabel(help)
+    }
+}
+
 struct HoverRecordButton: View {
     let action: () -> Void
     @State private var hovered = false

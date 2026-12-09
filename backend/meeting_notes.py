@@ -143,6 +143,9 @@ def markdown(note):
     if note.get("audio_path"):
         lines += ["", "Audio: [" + Path(note["audio_path"]).name + "](" +
                   urllib.parse.quote(Path(note["audio_path"]).name) + ")"]
+    if note.get("prep") or note.get("research"):
+        lines += ["", "## Prep (written before the meeting)", ""]
+        lines += [x for x in (note.get("prep"), note.get("research")) if x]
     if note.get("calendar"):
         event = note["calendar"]
         lines += ["", "Calendar: " + event.get("calendar", "") + " · " + event.get("account", ""),
@@ -391,7 +394,7 @@ def transcribe(config, audio):
         with tempfile.TemporaryDirectory(prefix="meeting-whisper-") as folder:
             output = Path(folder) / "transcript"
             run_process([binary(config, "WHISPER_BIN", "whisper-cli"), "-m", str(model),
-                         "-f", str(audio), "-l", language, "-otxt", "-of", str(output), "-nt"])
+                         "-f", str(audio), "-l", language, "-otxt", "-of", str(output), "-nt", "-sns"])
             result = output.with_suffix(".txt").read_text(encoding="utf-8").strip()
         return result, "whisper.cpp (local)"
     key = config.get(selected.upper() + "_API_KEY")
@@ -429,6 +432,75 @@ def transcribe(config, audio):
     return join_transcripts(texts), selected + " / " + model
 
 
+# Whisper describes noise instead of staying silent: "[crowd murmuring]", "(music)", "♪", "*laughs*".
+NON_SPEECH = re.compile(r"\[[^\]]*\]|\*[^*\n]{1,60}\*|[♪♫][^♪♫\n]*[♪♫]?|\((?:[^()\s]+\s?){1,4}\)")
+# Phrases Whisper invents over silence. A transcript made only of these has no real speech.
+SILENCE_PHRASES = re.compile(r"\b(?:thank you(?: (?:so|very) much)?(?: for watching)?|thanks for watching|please subscribe|"
+                             r"subtitles by [\w. ]+|transcribed by [\w. ]+|you|bye|okay|ok|um|uh|hmm)\b", re.IGNORECASE)
+
+
+def speech_only(text):
+    """The transcript without sound descriptions, so noise never reaches the summary."""
+    cleaned = NON_SPEECH.sub(" ", text or "")
+    return "\n".join(re.sub(r"[ \t]+", " ", line).strip() for line in cleaned.splitlines() if line.strip(" \t.,-")).strip()
+
+
+def has_speech(text):
+    """True when the transcript holds at least a few real spoken words, not just noise tags or silence phrases."""
+    words = re.findall(r"[\w']+", SILENCE_PHRASES.sub(" ", speech_only(text)))
+    return len(words) >= 3
+
+
+NO_SPEECH = "No speech was detected. Audio and typed notes are saved."
+
+
+def has_notes(text):
+    """Typed notes worth enhancing: more than a stray placeholder like "Notes" or a lone heading."""
+    words = [w.casefold() for w in re.findall(r"[\w']+", text or "")]
+    return any(w not in PLACEHOLDER_WORDS for w in words)
+
+
+PLACEHOLDER_WORDS = {"notes", "note", "my", "meeting", "untitled", "agenda", "todo", "to", "do", "tbd", "title", "heading"}
+
+
+def _words(text):
+    return re.findall(r"[\w']+", (text or "").casefold())
+
+
+def grounded(evidence, source):
+    """True when a task's supporting quote really appears in the notes or transcript (allowing small wording slips).
+
+    The quote must be a real sentence fragment (at least four words, or the whole of a short typed to-do), found
+    in one place in the source, not words scattered across an hour of transcript."""
+    quote, haystack = _words(evidence), _words(source)
+    if not quote or not haystack:
+        return False
+    joined, wanted = " " + " ".join(haystack) + " ", " " + " ".join(quote) + " "
+    if len(quote) < 4:
+        # A short quote only counts as a whole line of the typed notes or transcript, e.g. a to-do "Email Sam".
+        lines = {" ".join(_words(re.sub(r"^\s*(?:you|them)\s*:", "", line, flags=re.I))) for line in (source or "").splitlines()}
+        return " ".join(quote) in lines
+    if wanted in joined:
+        return True
+    size = len(quote) + max(2, len(quote) // 2)
+    need = 0.85 * len(quote)
+    for start in range(0, max(1, len(haystack) - len(quote) + 1)):
+        window = set(haystack[start:start + size])
+        if sum(word in window for word in quote) >= need:
+            return True
+    return False
+
+
+STOP_WORDS = {"the", "a", "an", "and", "or", "to", "of", "for", "on", "in", "with", "at", "by", "from", "about", "up",
+              "out", "into", "over", "next", "new", "follow", "make", "sure", "get", "do", "be", "is", "are", "will"}
+
+
+def about_evidence(title, evidence):
+    """The task says what its quote says: at least one real word of the title (or its stem) is in the quote."""
+    stems = lambda text: {w[:4] for w in _words(text) if w not in STOP_WORDS and len(w) > 2}
+    return bool(stems(title) & stems(evidence))
+
+
 def join_transcripts(parts):
     result = ""
     for part in parts:
@@ -454,17 +526,32 @@ Return only a JSON object with this exact shape:
 Up to five summary bullets; use fewer for short sources and never pad with filler.
 Never invent decisions, facts, deadlines, owners, or actions. Empty arrays are valid.
 Only use a due date (YYYY-MM-DD) when the source makes it clear, otherwise null.
+If the transcript is empty or only background noise, music or sound descriptions, there was no conversation:
+return empty summary, decisions and action_items, and never invent a meeting, topic, speaker or fact.
 Use the supplied date as reference for explicit relative dates. Resolve 'I' to user_name only for voice notes.
-For meetings, do not infer which speaker is the user. Unknown owner must be Unassigned.
+In transcripts, lines starting "You:" were said by the user (user_name) and "Them:" by other people on the call.
+A commitment on a "You:" line is owned by user_name. Never guess who "Them" is unless they say their name.
+Without those labels, do not infer which speaker is the user. Unknown owner must be Unassigned.
 Preserve the structure/emphasis of my typed notes when enhancing them; fill in only supported context.
-Keep decisions distinct from proposals. Extract explicit commitments, not every discussion topic.
+Keep decisions distinct from proposals.
+Action items: only when someone explicitly commits to, asks for, or assigns a concrete next step ("I'll send...",
+"can you...", "let's book...", "Sam to..."), or the typed notes list it as a to-do. Topics discussed, ideas, questions,
+suggestions and your own recommendations are not action items. If nobody committed to anything, action_items is [].
+Each evidence must be copied word for word from the source: the sentence where the commitment was made.
+background_before_meeting is research written before the meeting. Use it only to spell names and understand
+context. Never present it as something said, decided or agreed, and never take action items from it.
 If given chunk extractions, consolidate and deduplicate all action items without omitting their evidence.
 Do not include markdown code fences around the JSON."""
 
 
 def llm(config, source):
+    return validate_analysis(llm_json(config, SYSTEM_PROMPT, source))
+
+
+def llm_json(config, system, source):
+    """Ask the configured model (Ollama, a local server, OpenAI or Groq) for a JSON object."""
     selected = provider(config, "LLM")
-    messages = [{"role": "system", "content": SYSTEM_PROMPT},
+    messages = [{"role": "system", "content": system},
                 {"role": "user", "content": json.dumps(source, ensure_ascii=False)}]
     if selected == "ollama":
         base = config.get("OLLAMA_URL") or "http://127.0.0.1:11434"
@@ -498,7 +585,7 @@ def llm(config, source):
         result = json.loads(text)
     except (ValueError, AttributeError) as exc:
         raise AppError("LLM did not return valid JSON. Your transcript is saved; retry Enhance.") from exc
-    return validate_analysis(result)
+    return result
 
 
 FILLER = "no additional information recorded."
@@ -534,9 +621,16 @@ def synthesize(config, note):
     context = {"title": note["title"], "kind": note["kind"], "date": note["created_at"],
                "user_name": config.get("USER_NAME") or "Me"}
     # Bound each call without silently dropping the end of long meetings/notepads.
-    text = json.dumps({"typed_notes": note.get("notes", ""), "transcript": note.get("transcript", "")}, ensure_ascii=False)
+    # Only real speech is summarised: a transcript of noise is dropped, not handed to the model to embellish.
+    transcript = speech_only(note.get("transcript", "")) if has_speech(note.get("transcript", "")) else ""
+    background = "\n\n".join(x for x in (note.get("prep"), note.get("research")) if x)
+    if background:
+        # Prep written before the meeting: helps with names and context, but was not said in the meeting.
+        context["background_before_meeting"] = background[:6000]
+    text = json.dumps({"typed_notes": note.get("notes", ""), "transcript": transcript}, ensure_ascii=False)
     if len(text) <= 22000:
-        return llm(config, {**context, "typed_notes": note.get("notes", ""), "transcript": note.get("transcript", "")})
+        return drop_ungrounded(llm(config, {**context, "typed_notes": note.get("notes", ""), "transcript": transcript}),
+                               note.get("notes", "") + "\n" + transcript)
     chunks = [text[start:start + 18000] for start in range(0, len(text), 18000)]
     analyses = [llm(config, {**context, "source_fragment": chunk, "fragment": i + 1}) for i, chunk in enumerate(chunks)]
     # Hierarchical merge bounds subsequent context; all extracted tasks/decisions are retained separately.
@@ -552,6 +646,13 @@ def synthesize(config, note):
     result = analyses[0]
     result["action_items"] = all_actions
     result["decisions"] = all_decisions
+    return drop_ungrounded(result, note.get("notes", "") + "\n" + transcript)
+
+
+def drop_ungrounded(result, source):
+    """Remove action items whose evidence the model made up; every kept task must be traceable to the source."""
+    result["action_items"] = [task for task in result["action_items"]
+                              if grounded(task.get("evidence", ""), source) and about_evidence(task["title"], task.get("evidence", ""))]
     return result
 
 
@@ -588,13 +689,25 @@ def process_note(config, store, note_id, args):
             if args.get("source") or args.get("recording") or not note.get("transcript") and (note.get("audio_path") or raw_audio):
                 audio = prepare_audio(config, store, note_id, args)
                 store.update(note_id, {"audio_path": str(audio), "state": "transcribing"})
-                transcript, engine = transcribe(config, audio)
+                live = str(args.get("transcript") or "").strip()
+                if args.get("recording") and has_speech(live):
+                    # Transcribed on-device while recording: the notes are ready without a second pass.
+                    transcript, engine = live, "Apple on-device (live)"
+                else:
+                    transcript, engine = transcribe(config, audio)
                 if not transcript.strip():
-                    raise AppError("No speech was detected. Audio and typed notes are saved.")
+                    raise AppError(NO_SPEECH)
                 store.update(note_id, {"transcript": transcript, "transcription_engine": engine})
             note = store.get(note_id)
             if not (note.get("notes", "").strip() or note.get("transcript", "").strip()):
                 raise AppError("Add notes or import/record audio before enhancing.")
+            if not has_notes(note.get("notes", "")) and not has_speech(note.get("transcript", "")):
+                # Noise only, e.g. "[crowd murmuring]": say so instead of letting the model invent a meeting.
+                # Earlier made-up results go too; tasks you have ticked off or that quote real text stay.
+                source = note.get("notes", "") + "\n" + note.get("transcript", "")
+                tasks = [t for t in note.get("tasks", []) if t.get("status") == "done" or grounded(t.get("evidence", ""), source)]
+                store.update(note_id, {"summary": [], "decisions": [], "enhanced_notes": "", "tasks": tasks})
+                raise AppError(NO_SPEECH)
             store.update(note_id, {"state": "summarizing"})
             # A retry reuses the saved transcript, so a summary failure never uploads audio twice.
             analysis = synthesize(config, note)
@@ -840,7 +953,18 @@ def dispatch(config, command, args):
         allowed = {"event_id", "title", "start", "end", "calendar", "account"}
         if not isinstance(event, dict) or set(event) - allowed or not all(isinstance(v, str) for v in event.values()):
             raise AppError("Invalid calendar event context.")
-        return store.update(args["id"], {"calendar": event})
+        import meeting_prep  # attendees and the invite's description come from the calendar cache
+        return store.update(args["id"], {"calendar": meeting_prep.enrich(config, event)})
+    if command in ("prep", "prep-event"):
+        import meeting_prep
+        if command == "prep-event":
+            event = meeting_prep.find_event(config, str(args.get("event_id", "")))
+            if not event:
+                raise AppError("That meeting is no longer in your calendar. Refresh calendars and try again.")
+            note = meeting_prep.ensure_note(config, store, event)
+        else:
+            note = store.get(args["id"])
+        return meeting_prep.write_brief(config, store, note["id"])
     if command == "process":
         return process_note(config, store, args["id"], args)
     if command == "task":
@@ -867,7 +991,7 @@ def dispatch(config, command, args):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["status", "list", "create", "get", "save", "prepare-recording", "attach-event", "process", "task", "add-task", "notion-sync", "tasks", "note-files", "reindex", "google-status", "google-connect", "google-disconnect", "google-refresh", "google-import-client", "google-feed-add", "google-feed-remove", "configure-ai"])
+    parser.add_argument("command", choices=["status", "list", "create", "get", "save", "prepare-recording", "attach-event", "prep", "prep-event", "process", "task", "add-task", "notion-sync", "tasks", "note-files", "reindex", "google-status", "google-connect", "google-disconnect", "google-refresh", "google-import-client", "google-feed-add", "google-feed-remove", "configure-ai"])
     parser.add_argument("--env")
     parser.add_argument("--json", help="JSON arguments (app uses stdin to keep private text off process listings)")
     cli = parser.parse_args()

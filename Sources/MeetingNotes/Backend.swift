@@ -36,11 +36,25 @@ struct MeetingNote: Codable, Identifiable {
     var audioPath: String?
     var markdownPath: String
     var notion: NotionState
+    /// Written before the meeting: who's coming, the invite, and earlier notes with them.
+    var prep: String? = nil
+    /// Web background on the guests, saved by ChatGPT, Claude or OpenAI web search.
+    var research: String? = nil
+    var researchBy: String? = nil
+    var calendar: NoteEvent? = nil
     enum CodingKeys: String, CodingKey {
-        case id, title, kind, notes, transcript, summary, decisions, tasks, state, error, notion
+        case id, title, kind, notes, transcript, summary, decisions, tasks, state, error, notion, prep, research, calendar
+        case researchBy = "research_by"
         case createdAt = "created_at", updatedAt = "updated_at", enhancedNotes = "enhanced_notes"
         case audioPath = "audio_path", markdownPath = "markdown_path"
     }
+}
+
+struct NoteEvent: Codable {
+    var eventID: String?
+    var title: String?
+    var start: String?
+    enum CodingKeys: String, CodingKey { case title, start; case eventID = "event_id" }
 }
 
 struct AppStatus: Decodable {

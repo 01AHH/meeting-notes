@@ -16,6 +16,9 @@ struct SettingsPage: View {
     @State private var screenAllowed = SystemAudioAccess.status == .allowed
     @State private var appearance = Appearance.current
     @State private var advancedGoogle = false
+    @AppStorage(LiveTranscript.enabledKey) private var liveOn = true
+    @AppStorage(RecordingPanel.enabledKey) private var panelOn = true
+    @AppStorage(AutoStop.enabledKey) private var autoStopOn = true
 
     var body: some View {
         VStack(spacing: 0) {
@@ -183,6 +186,21 @@ struct SettingsPage: View {
             SettingRow(title: "Meeting audio", detail: screenAllowed ? "Allowed. Meeting Notes records system audio only, never your screen."
                                                                       : "Needed to hear others on the call. System audio only, never your screen.") {
                 access(screenAllowed) { await requestScreen() }
+            }
+        }
+        SettingsGroup("While recording") {
+            SettingRow(title: "Live transcript", detail: LiveTranscript.supported
+                       ? "Transcribes as you talk, on this Mac, so notes are ready the moment the meeting ends."
+                       : "Needs macOS 26. Recordings are transcribed when they stop instead.") {
+                Toggle("", isOn: $liveOn).toggleStyle(.switch).labelsHidden().tint(NotesTheme.accent).disabled(!LiveTranscript.supported)
+            }
+            DashedRule()
+            SettingRow(title: "Show transcript window", detail: "A small panel at the edge of the screen shows what’s being heard. Click it to open the transcript.") {
+                Toggle("", isOn: $panelOn).toggleStyle(.switch).labelsHidden().tint(NotesTheme.accent)
+            }
+            DashedRule()
+            SettingRow(title: "Stop when the meeting ends", detail: "After the calendar event ends and the call goes quiet, or after 15 quiet minutes, recording stops on its own. You get 30 seconds to keep it going.") {
+                Toggle("", isOn: $autoStopOn).toggleStyle(.switch).labelsHidden().tint(NotesTheme.accent)
             }
         }
         if let status = model.status {

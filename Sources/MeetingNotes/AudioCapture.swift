@@ -77,6 +77,9 @@ final class AudioTrackWriter {
         }
     }
 
+    /// Where host-clock time `seconds` falls in the recording.
+    func position(of seconds: Double) -> Double { max(0, seconds - epoch) }
+
     /// After a pause: later audio is placed as if the paused time never happened.
     func skip(_ seconds: Double) { epoch += max(0, seconds) }
 
@@ -141,6 +144,8 @@ final class AudioCapture: NSObject {
     private var pausedAt: Double?
     var isPaused: Bool { pausedAt != nil }
     var onFailure: ((String) -> Void)?
+    /// Every captured buffer also goes here, for live transcription and the level meter.
+    let listeners = FeedSet()
 
     private static func hostSeconds(_ hostTime: UInt64) -> Double { Double(AudioConvertHostTimeToNanos(hostTime)) / 1e9 }
 
@@ -243,7 +248,10 @@ final class AudioCapture: NSObject {
     /// Runs on `queue`.
     private func write(_ buffer: AVAudioPCMBuffer, at seconds: Double, to writer: AudioTrackWriter?) {
         guard firstError == nil, let writer else { return }
-        do { try writer.append(buffer, at: seconds) } catch {
+        do {
+            try writer.append(buffer, at: seconds)
+            listeners.push(buffer, from: writer === micWriter ? .you : .them, at: writer.position(of: seconds))
+        } catch {
             firstError = error
             DispatchQueue.main.async { self.onFailure?(error.localizedDescription) }
         }

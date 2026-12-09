@@ -27,6 +27,15 @@ SCOPES = "openid email https://www.googleapis.com/auth/calendar.readonly"
 SUPPORT = Path.home() / "Library/Application Support/MeetingNotes"
 
 
+def plain_description(value):
+    """An invite's description as plain text: Google sends HTML. Kept short; it is context for meeting prep."""
+    import html
+    text = re.sub(r"<br\s*/?>|</p>|</li>", "\n", str(value or ""), flags=re.IGNORECASE)
+    text = html.unescape(re.sub(r"<[^>]+>", " ", text))
+    text = re.sub(r"[ \t]+", " ", text)
+    return re.sub(r"\n\s*\n+", "\n\n", text).strip()[:2000]
+
+
 def truth(value):
     return str(value).lower() in ("true", "yes", "1")
 
@@ -359,7 +368,12 @@ class GoogleCalendar:
                 "start": start.astimezone(dt.timezone.utc).isoformat(timespec="seconds"),
                 "end": end.astimezone(dt.timezone.utc).isoformat(timespec="seconds"), "calendar_id": calendar["id"],
                 "calendar": calendar["title"], "account": calendar["account"],
-                "meeting_url": meeting_link(row.get("hangoutLink"), *video, row.get("location"), row.get("description"))})
+                "meeting_url": meeting_link(row.get("hangoutLink"), *video, row.get("location"), row.get("description")),
+                "attendees": [{"name": person.get("displayName") or "", "email": person.get("email") or ""}
+                              for person in row.get("attendees", []) if not person.get("self") and not person.get("resource")
+                              and person.get("responseStatus") != "declined"][:40],
+                "organizer": (row.get("organizer") or {}).get("email", ""),
+                "description": plain_description(row.get("description"))})
         return result
 
     def import_credentials(self, source):
@@ -400,6 +414,8 @@ def dispatch(config, request, command, args):
         seen = set()
         combined = [event for event in sorted(combined, key=lambda item: item["start"])
                     if not (event["id"] in seen or seen.add(event["id"]))]
+        # One list of the meetings you chose to see, for meeting prep and the assistants' upcoming_meetings tool.
+        write_private(support / "upcoming-cache.json", combined)
         return {**google, "feeds": feeds.status(), "calendars": google["calendars"] + links["calendars"],
                 "events": combined, "errors": google["errors"] + links["errors"]}
     if command == "google-feed-add":

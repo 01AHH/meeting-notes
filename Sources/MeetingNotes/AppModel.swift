@@ -28,6 +28,16 @@ final class AppModel: ObservableObject {
     let calendar = CalendarMonitor()
     var openMainWindow: (() -> Void)?
     private let capture = AudioCapture()
+    /// What's being said, transcribed as it is recorded.
+    lazy var live = LiveTranscript(feeds: capture.listeners)
+    let panel = RecordingPanel()
+    /// The calendar event being recorded, so the recording can stop when it ends.
+    @Published private(set) var recordingMeeting: CalendarMeeting?
+    /// Set when recording is about to stop on its own; "Keep recording" clears it.
+    @Published private(set) var autoStopAt: Date?
+    private var pendingMeeting: CalendarMeeting?
+    private var autoStopSnoozed: Date?
+    private var watchdog: Timer?
     private var pending: [String: [String: Any]] = [:]
     private var localEdits: [String: [String: String]] = [:]
     private var debounce: Task<Void, Never>?
@@ -45,6 +55,10 @@ final class AppModel: ObservableObject {
     init() {
         calendar.onRecord = { [weak self] meeting in
             Task { @MainActor in await self?.recordMeeting(meeting) }
+        }
+        // Assistants can write to notes (meeting research); show it when you come back to the app.
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in if self?.status != nil { await self?.refresh() } }
         }
         capture.onFailure = { [weak self] message in
             Task { @MainActor in
@@ -277,6 +291,12 @@ final class AppModel: ObservableObject {
             try await capture.start(directory: URL(fileURLWithPath: directory), id: active.id, micOnly: voiceOnly)
             recordingID = active.id
             recordingStarted = Date()
+            recordingMeeting = pendingMeeting ?? calendar.upcoming.filter { $0.start <= Date().addingTimeInterval(300) && $0.end > Date() }
+                .max { $0.start < $1.start }
+            pendingMeeting = nil
+            live.start(sources: voiceOnly ? [.you] : [.you, .them])
+            if RecordingPanel.enabled { panel.show(model: self) }
+            startWatchdog()
             selectedID = active.id
             banner = nil
             await refresh()
@@ -293,13 +313,77 @@ final class AppModel: ObservableObject {
             banner = "A recording is already running. Stop it before starting another meeting."
             return
         }
-        guard let note = await create(kind: "meeting", title: meeting.title) else { return }
+        // Record into the note you prepped for this meeting, if there is one.
+        let prepped = note(for: meeting).flatMap { canRecordInto($0) ? $0 : nil }
+        var made = prepped
+        if made == nil { made = await create(kind: "meeting", title: meeting.title) }
+        guard let note = made else { return }
+        if prepped != nil { selectedID = note.id }
         do {
             let _: MeetingNote = try await Backend.call("attach-event", ["id": note.id, "calendar": meeting.context])
             openMainWindow?()
             NSApp.activate(ignoringOtherApps: true)
+            pendingMeeting = meeting
             await startRecording()
+            pendingMeeting = nil
         } catch { banner = error.localizedDescription }
+    }
+
+    // MARK: Meeting prep
+
+    /// The note made for a calendar meeting (by prepping or recording it), if any.
+    func note(for meeting: CalendarMeeting) -> MeetingNote? {
+        notes.filter { $0.calendar?.eventID == meeting.id }.max { $0.createdAt < $1.createdAt }
+    }
+
+    /// Open a note for an upcoming meeting with who's coming, the invite and what you discussed with them before.
+    func prepare(_ meeting: CalendarMeeting) async {
+        if let existing = note(for: meeting) {
+            select(existing.id)
+            if existing.prep == nil { await refreshPrep(existing.id) }
+            return
+        }
+        guard let note = await create(kind: "meeting", title: meeting.title) else { return }
+        do {
+            let _: MeetingNote = try await Backend.call("attach-event", ["id": note.id, "calendar": meeting.context])
+        } catch { banner = error.localizedDescription }
+        select(note.id)
+        await refreshPrep(note.id)
+    }
+
+    func refreshPrep(_ id: String) async {
+        busy.insert(id)
+        defer { busy.remove(id) }
+        do { let _: MeetingNote = try await Backend.call("prep", ["id": id]) } catch { banner = "Couldn’t prepare: " + error.localizedDescription }
+        await refresh()
+    }
+
+    enum Assistant: String, CaseIterable { case chatGPT = "ChatGPT", claude = "Claude"
+        private var bundleIDs: [String] { self == .chatGPT ? ["com.openai.codex", "com.openai.chat"] : ["com.anthropic.claudefordesktop"] }
+        var appURL: URL? { bundleIDs.lazy.compactMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }.first }
+    }
+
+    func connected(_ assistant: Assistant) -> Bool { assistant == .chatGPT ? chatGPTConnected : claudeDesktopConnected }
+
+    /// Ask ChatGPT or Claude, which can search the web, to research the guests and save it into this note.
+    func research(_ note: MeetingNote, with assistant: Assistant) {
+        guard connected(assistant) else {
+            assistant == .chatGPT ? connectChatGPT() : connectClaudeDesktop()
+            banner = "Connected " + assistant.rawValue + " to your notes. Quit and reopen it, then choose Research again."
+            return
+        }
+        let title = note.calendar?.title ?? note.title
+        let when = note.calendar?.start.flatMap { ISO8601DateFormatter().date(from: $0) }
+            .map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "soon"
+        let prompt = """
+        Prepare me for my meeting "\(title)" (\(when)). Use the Meeting Notes tools: call upcoming_meetings to find it         (event_id \(note.calendar?.eventID ?? "unknown")) and see who's coming. Search the web for each guest and their company:         current role, background, what they're working on now, recent news. Then call save_meeting_prep with that event_id,         researched_by "\(assistant.rawValue)", and short Markdown: a "### Name" section per person with 3-6 bullets,         "### Worth asking" with 2-4 questions, and "**Sources:**" links. Only include what sources support, and say if         you can't identify someone.
+        """
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(prompt, forType: .string)
+        if let app = assistant.appURL {
+            NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration())
+        }
+        banner = "Request copied. Paste it into " + assistant.rawValue + " (⌘V). The research appears in this note’s Prep tab."
     }
 
     func pauseRecording() {
@@ -315,6 +399,7 @@ final class AppModel: ObservableObject {
             recordingStarted = Date().addingTimeInterval(-elapsed)  // the timer carries on from where it paused
             pausedElapsed = nil
             banner = nil
+            live.resumed()
         } catch {
             banner = "Recording couldn’t resume: " + error.localizedDescription
         }
@@ -326,16 +411,57 @@ final class AppModel: ObservableObject {
         guard let id = recordingID else { return }
         starting = true
         defer { starting = false }
+        watchdog?.invalidate()
+        watchdog = nil
+        autoStopAt = nil
+        autoStopSnoozed = nil
         do { try await capture.stop() } catch { banner = "Capture stopped: " + error.localizedDescription }
+        panel.hide()
+        let transcript = await live.finish()
         recordingID = nil
         recordingStarted = nil
         pausedElapsed = nil
+        recordingMeeting = nil
         await flush()
-        if process { await enhance(id, recording: true) }
+        // The live transcript is used straight away; without one the audio is transcribed as before.
+        if process { await enhance(id, recording: true, transcript: transcript) }
         else { await refresh() }
     }
 
-    func enhance(_ id: String, recording: Bool = false, source: URL? = nil) async {
+    /// Stop a recording nobody stopped: the calendar event is over and the call has gone quiet,
+    /// or nothing has been heard for 15 minutes. A 30-second countdown shows first.
+    private func startWatchdog() {
+        watchdog?.invalidate()
+        watchdog = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.checkAutoStop() }
+        }
+    }
+
+    private func checkAutoStop() {
+        guard isRecording, !isPaused, !starting, AutoStop.enabled else { autoStopAt = nil; return }
+        let now = Date()
+        let quiet = now.timeIntervalSince(live.lastActivity)
+        let ended = recordingMeeting.map { now > $0.end } ?? false
+        let snoozed = autoStopSnoozed.map { now < $0 } ?? false
+        guard !snoozed, (ended && quiet > 60) || quiet > 15 * 60 else { autoStopAt = nil; return }
+        guard let deadline = autoStopAt else {
+            autoStopAt = now.addingTimeInterval(30)
+            panel.expand()
+            return
+        }
+        if now >= deadline {
+            autoStopAt = nil
+            banner = ended ? "Recording stopped because the meeting ended." : "Recording stopped after 15 quiet minutes."
+            Task { await stopRecording() }
+        }
+    }
+
+    func keepRecording() {
+        autoStopAt = nil
+        autoStopSnoozed = Date().addingTimeInterval(10 * 60)
+    }
+
+    func enhance(_ id: String, recording: Bool = false, source: URL? = nil, transcript: String? = nil) async {
         guard !busy.contains(id), recordingID != id else { return }
         await flush()
         guard pending.isEmpty else { return }
@@ -344,6 +470,7 @@ final class AppModel: ObservableObject {
         var args: [String: Any] = ["id": id]
         if recording { args["recording"] = true }
         if let source { args["source"] = source.path }
+        if let transcript, !transcript.isEmpty { args["transcript"] = transcript }
         var failure: String?
         do {
             let _: MeetingNote = try await Backend.call("process", args)
@@ -607,4 +734,9 @@ final class AppModel: ObservableObject {
             banner = "Copied the complete note, including its full transcript."
         } catch { banner = error.localizedDescription }
     }
+}
+
+enum AutoStop {
+    static let enabledKey = "recording.autoStop"
+    static var enabled: Bool { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
 }

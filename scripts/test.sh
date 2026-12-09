@@ -12,8 +12,8 @@ done
 mkdir -p .build .swift-cache
 swiftc -swift-version 5 -parse-as-library \
   -target "$(uname -m)-apple-macos15.0" -module-cache-path "$PROJECT_DIR/.swift-cache" \
-  -framework AppKit -framework AVFoundation -framework CoreAudio \
-  Sources/MeetingNotes/Errors.swift Sources/MeetingNotes/AudioCapture.swift tests/AudioCaptureTests.swift -o .build/audio-tests
+  -framework AppKit -framework AVFoundation -framework CoreAudio -framework Speech \
+  Sources/MeetingNotes/Errors.swift Sources/MeetingNotes/AudioCapture.swift Sources/MeetingNotes/LiveTranscript.swift tests/AudioCaptureTests.swift -o .build/audio-tests
 .build/audio-tests
 swiftc -swift-version 5 -parse-as-library \
   -target "$(uname -m)-apple-macos15.0" -module-cache-path "$PROJECT_DIR/.swift-cache" \

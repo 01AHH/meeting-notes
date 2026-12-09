@@ -102,7 +102,11 @@ class GoogleCalendarTests(unittest.TestCase):
         duplicate = self.client.normalize([rows[0]], changed_calendar, self.now)[0]
         self.assertEqual(result[0]["id"], duplicate["id"])
         self.assertIsNotNone(google.parse_date(result[0]["start"]))
-        self.assertNotIn("attendees", result[0])
+        # Guests are kept as name and email only (for meeting prep), never response details or yourself.
+        guests = self.client.normalize([self.event(attendees=[{"self": True, "email": "work@example.com"},
+            {"email": "alex@nomello.com", "displayName": "Alex Ho", "responseStatus": "accepted", "comment": "private"},
+            {"email": "room@resource.calendar.google.com", "resource": True}])], calendar, self.now)[0]
+        self.assertEqual(guests["attendees"], [{"name": "Alex Ho", "email": "alex@nomello.com"}])
         live = self.client.normalize([self.event(uid="live", minutes=-20)], calendar, self.now)
         self.assertEqual(len(live), 1, "A meeting in progress stays listed so it can still be joined")
 

@@ -11,6 +11,7 @@ import wave
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 import meeting_notes as app
 import agent_server as agent
+import meeting_prep as prep
 
 
 def analysis(title="Send launch brief"):
@@ -55,6 +56,85 @@ class StorageTests(unittest.TestCase):
         self.assertEqual([t["title"] for t in tasks], ["Book room"])
         with self.assertRaises(app.AppError):
             app.dispatch(self.config, "note-files", {"ids": ["../secret"]})
+
+    def test_noise_only_transcript_is_not_summarised(self):
+        for noise in ("[crowd murmuring]", "(crowd murmuring)", "[BLANK_AUDIO]\n[Music]", "♪ ♪", "Thank you. Thanks for watching!",
+                      " [ Crowd murmuring ] you"):
+            self.assertFalse(app.has_speech(noise), noise)
+        self.assertTrue(app.has_speech("[crowd murmuring] Let's ship the launch on Monday."))
+        self.assertEqual(app.speech_only("[laughs] Ship it Monday. (applause)"), "Ship it Monday.")
+        self.store.update(self.note["id"], {"transcript": "[crowd murmuring]"})
+        with patch.object(app, "synthesize", return_value=analysis()) as synthesize:
+            with self.assertRaises(app.AppError) as raised:
+                app.process_note(self.config, self.store, self.note["id"], {})
+        synthesize.assert_not_called()
+        self.assertIn("No speech", str(raised.exception))
+        self.assertEqual(self.store.get(self.note["id"])["summary"], [])
+
+    def test_placeholder_notes_and_invented_tasks_do_not_survive_noise(self):
+        made_up = {"title": "Research new coffee suppliers", "owner": "Unassigned", "due_date": None, "id": "x", "status": "todo",
+                   "evidence": "we agreed to research more options before the next meeting."}
+        self.store.update(self.note["id"], {"transcript": "(crowd murmuring)", "notes": "Notes",
+                                            "summary": ["Discuss potential new coffee supplier"], "tasks": [made_up]})
+        with patch.object(app, "synthesize") as synthesize, self.assertRaises(app.AppError):
+            app.process_note(self.config, self.store, self.note["id"], {})
+        synthesize.assert_not_called()
+        saved = self.store.get(self.note["id"])
+        self.assertEqual((saved["summary"], saved["tasks"]), ([], []))
+
+    def test_tasks_must_quote_the_source(self):
+        result = {"action_items": [{"title": "Send brief", "evidence": "Arthur will send the launch brief."},
+                                   {"title": "Invented", "evidence": "We agreed to switch coffee suppliers."}]}
+        kept = app.drop_ungrounded(result, "ok so Arthur will send the launch brief tomorrow")["action_items"]
+        self.assertEqual([t["title"] for t in kept], ["Send brief"])
+
+    def test_tasks_need_a_real_commitment_not_scattered_words(self):
+        transcript = ("Them: we talked about coffee for a while and the weather.\n" + "Them: some other chat here. " * 50 +
+                      "You: suppliers are interesting I guess.\nYou: I'll email Sam the contract by Friday.")
+        result = {"action_items": [
+            # Every word appears somewhere, but never together: made up.
+            {"title": "Research coffee suppliers", "evidence": "research new coffee suppliers"},
+            # A real quote, but the task isn't about it.
+            {"title": "Book an offsite", "evidence": "I'll email Sam the contract by Friday"},
+            # A one-word "quote" proves nothing.
+            {"title": "Coffee", "evidence": "coffee"},
+            {"title": "Email Sam the contract", "evidence": "I'll email Sam the contract by Friday"}]}
+        kept = app.drop_ungrounded(result, transcript)["action_items"]
+        self.assertEqual([t["title"] for t in kept], ["Email Sam the contract"])
+
+    def test_short_typed_todo_counts_as_its_own_evidence(self):
+        result = {"action_items": [{"title": "Email Sam", "evidence": "Email Sam"}]}
+        self.assertEqual(len(app.drop_ungrounded(result, "Notes\n- Email Sam\n")["action_items"]), 1)
+
+    def test_live_transcript_skips_whisper(self):
+        Path(self.folder.name, self.note["id"] + ".mic.caf").write_bytes(b"x" * 256)
+        live = "You: I'll send the pricing deck to Sarah by Friday.\nThem: Great, thanks."
+        with patch.object(app, "prepare_audio", return_value=Path(self.folder.name) / "a.wav"), \
+             patch.object(app, "transcribe") as whisper, \
+             patch.object(app, "llm", return_value=app.validate_analysis(analysis())):
+            app.process_note(self.config, self.store, self.note["id"], {"recording": True, "transcript": live})
+        whisper.assert_not_called()
+        note = self.store.get(self.note["id"])
+        self.assertEqual(note["transcript"], live)
+        self.assertEqual(note["transcription_engine"], "Apple on-device (live)")
+
+    def test_empty_live_transcript_falls_back_to_whisper(self):
+        Path(self.folder.name, self.note["id"] + ".mic.caf").write_bytes(b"x" * 256)
+        with patch.object(app, "prepare_audio", return_value=Path(self.folder.name) / "a.wav"), \
+             patch.object(app, "transcribe", return_value=("Let's ship the beta on Monday, says Sam.", "whisper")) as whisper, \
+             patch.object(app, "llm", return_value=app.validate_analysis(analysis())):
+            app.process_note(self.config, self.store, self.note["id"], {"recording": True, "transcript": "Them: (music)"})
+        whisper.assert_called_once()
+
+    def test_typed_notes_are_still_enhanced_when_audio_is_only_noise(self):
+        self.store.update(self.note["id"], {"transcript": "[crowd murmuring]", "notes": "Pricing review with Sam"})
+        seen = {}
+        def fake_llm(config, source):
+            seen.update(source)
+            return app.validate_analysis(analysis())
+        with patch.object(app, "llm", side_effect=fake_llm):
+            app.process_note(self.config, self.store, self.note["id"], {})
+        self.assertEqual(seen["transcript"], "", "Noise must not reach the model")
 
     def test_note_files_refuses_a_note_that_is_processing(self):
         lock = Path(self.folder.name) / (self.note["id"] + ".processing.lock")
@@ -129,19 +209,19 @@ class StorageTests(unittest.TestCase):
             request.assert_not_called()
 
     def test_long_meeting_uses_every_chunk_and_keeps_last_task(self):
-        note = self.store.save(self.note["id"], {"transcript": "context " * 9000 + "LAST_TASK_MARKER"})
+        note = self.store.save(self.note["id"], {"transcript": "context " * 9000 + "I will send the LAST_TASK_MARKER report"})
         observed = []
         def fake_llm(config, source):
             observed.append(source)
             result = analysis()
             if "LAST_TASK_MARKER" in source.get("source_fragment", ""):
-                result["action_items"] = [{"title": "Last task", "owner": "Unassigned", "due_date": None, "evidence": "LAST_TASK_MARKER"}]
+                result["action_items"] = [{"title": "Send the report", "owner": "Unassigned", "due_date": None, "evidence": "I will send the LAST_TASK_MARKER report"}]
             return result
         with patch.object(app, "llm", side_effect=fake_llm):
             result = app.synthesize(self.config, note)
         self.assertTrue(any("LAST_TASK_MARKER" in x.get("source_fragment", "") for x in observed))
-        self.assertIn("Last task", [x["title"] for x in result["action_items"]])
-        self.assertTrue(self.store.get(note["id"])["transcript"].endswith("LAST_TASK_MARKER"))
+        self.assertIn("Send the report", [x["title"] for x in result["action_items"]])
+        self.assertTrue(self.store.get(note["id"])["transcript"].endswith("LAST_TASK_MARKER report"))
 
     def test_reenhancing_retains_manual_completed_tasks(self):
         previous = [{"id": "task-1", "title": "Buy milk", "owner": "Me", "due_date": None, "status": "done"}]
@@ -381,3 +461,74 @@ class ProtocolTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MeetingPrepTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.config = {"MEETING_NOTES_DIR": self.folder.name + "/notes", "GOOGLE_STATE_DIR": self.folder.name,
+                       "_env_path": "/test/.env", "LLM_PROVIDER": "ollama"}
+        self.store = app.Store(self.config)
+        import datetime as dt
+        soon = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=2)
+        self.event = {"id": "evt1", "title": "Coffee with Alex", "start": soon.isoformat(timespec="seconds"),
+                      "end": (soon + dt.timedelta(minutes=30)).isoformat(timespec="seconds"), "calendar": "Work",
+                      "account": "me@example.com", "description": "Internship chat",
+                      "attendees": [{"name": "Alex Ho", "email": "alex@nomello.com"},
+                                    {"name": "Sam Lee", "email": "sam@example.com"}]}
+        Path(self.folder.name, "upcoming-cache.json").write_text(json.dumps([self.event]))
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def test_brief_lists_guests_invite_and_history_without_a_model(self):
+        earlier = self.store.create("Nomello intro", "meeting")
+        self.store.update(earlier["id"], {"summary": ["Alex built a music focus app"], "calendar": {"event_id": "old",
+                          "attendees": [{"name": "Alex", "email": "alex@nomello.com"}]},
+                          "tasks": [{"id": "t", "title": "Send Alex the deck", "owner": "Arthur", "status": "todo"}]})
+        # Shares only my own company's domain: not history with Alex.
+        internal = self.store.create("Team standup", "meeting")
+        self.store.update(internal["id"], {"summary": ["Sprint"], "calendar": {"event_id": "x",
+                          "attendees": [{"name": "Kim", "email": "kim@example.com"}]}})
+        with patch.object(app, "llm_json") as model, patch.object(app, "request") as web:
+            note = app.dispatch(self.config, "prep-event", {"event_id": "evt1"})
+        model.assert_not_called()
+        web.assert_not_called()
+        self.assertIn("**Alex Ho** · alex@nomello.com (nomello.com)", note["prep"])
+        self.assertNotIn("(example.com)", note["prep"])
+        self.assertIn("Internship chat", note["prep"])
+        self.assertIn("Nomello intro", note["prep"])
+        self.assertIn("Open: Send Alex the deck (Arthur)", note["prep"])
+        self.assertNotIn("Team standup", note["prep"])
+        self.assertEqual(note["calendar"]["event_id"], "evt1")
+        # Prepping again reuses the same note.
+        again = app.dispatch(self.config, "prep-event", {"event_id": "evt1"})
+        self.assertEqual(again["id"], note["id"])
+
+    def test_assistant_research_is_saved_and_reaches_the_summary_only_as_background(self):
+        tools = {t["name"] for t in agent.tools_for(self.config)}
+        self.assertTrue({"upcoming_meetings", "save_meeting_prep"} <= tools)
+        listed = agent.call_tool(self.config, "upcoming_meetings", {})
+        self.assertEqual(listed["meetings"][0]["attendees"][0]["name"], "Alex Ho")
+        saved = agent.call_tool(self.config, "save_meeting_prep", {"event_id": "evt1", "research": "### Alex Ho\n- Founded Nomello",
+                                                                    "researched_by": "ChatGPT"})
+        note = self.store.get(saved["note_id"])
+        self.assertEqual(note["research"], "### Alex Ho\n- Founded Nomello")
+        self.assertEqual(note["research_by"], "ChatGPT")
+        self.assertIn("Who's coming", note["prep"])
+        self.assertIn("Founded Nomello", app.markdown(note))
+        seen = {}
+        def fake_llm(config, source):
+            seen.update(source)
+            result = analysis()
+            result["action_items"] = [{"title": "Invest in Nomello", "owner": "Unassigned", "evidence": "Founded Nomello"}]
+            return result
+        self.store.update(note["id"], {"transcript": "You: great to meet you Alex.\nThem: thanks for having me today."})
+        with patch.object(app, "llm", side_effect=fake_llm):
+            result = app.synthesize(self.config, self.store.get(note["id"]))
+        self.assertIn("Founded Nomello", seen["background_before_meeting"])
+        self.assertEqual(result["action_items"], [], "Research is background, never a source of tasks")
+
+    def test_save_meeting_prep_rejects_unknown_meetings(self):
+        with self.assertRaises(app.AppError):
+            agent.call_tool(self.config, "save_meeting_prep", {"event_id": "nope", "research": "x"})

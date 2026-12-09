@@ -8,14 +8,14 @@ ARCH="$(uname -m)"
 swiftc -swift-version 5 -parse-as-library -O \
   -target "$ARCH-apple-macos15.0" \
   -module-cache-path "$PROJECT_DIR/.swift-cache" \
-  -framework AppKit -framework SwiftUI -framework AVFoundation -framework CoreAudio \
+  -framework AppKit -framework SwiftUI -framework AVFoundation -framework CoreAudio -framework Speech \
   Sources/MeetingNotes/*.swift -o "$APP/Contents/MacOS/MeetingNotes"
 swiftc -O -target "$ARCH-apple-macos15.0" -module-cache-path "$PROJECT_DIR/.swift-cache" \
   -framework Security backend/TokenVault.swift -o "$APP/Contents/MacOS/MeetingNotesTokenStore"
 cp resources/Info.plist "$APP/Contents/Info.plist"
 # Regenerate the icon with: swift scripts/make-icon.swift
 cp resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-cp backend/meeting_notes.py backend/agent_server.py backend/google_calendar.py backend/calendar_feeds.py "$APP/Contents/Resources/backend/"
+cp backend/meeting_notes.py backend/meeting_prep.py backend/agent_server.py backend/google_calendar.py backend/calendar_feeds.py "$APP/Contents/Resources/backend/"
 mkdir -p "$APP/Contents/Resources/backend/vendor"
 cp -R backend/vendor/. "$APP/Contents/Resources/backend/vendor/"
 cp .env.example "$APP/Contents/Resources/env.example"

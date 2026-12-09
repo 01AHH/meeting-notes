@@ -33,6 +33,16 @@ class FeedParserTests(unittest.TestCase):
                       URL.replace("calendar.google.com", "user:pass@calendar.google.com")):
             with self.assertRaises(google.GoogleError): feeds.validate_url(value)
 
+    def test_guests_and_description_come_through_for_meeting_prep(self):
+        extra = ("ATTENDEE;CN=Alex Ho;PARTSTAT=ACCEPTED:mailto:alex@nomello.com\r\n"
+                 "ATTENDEE;CN=Me;PARTSTAT=ACCEPTED:mailto:me@example.com\r\n"
+                 "ATTENDEE;CN=Declined;PARTSTAT=DECLINED:mailto:no@acme.com\r\n"
+                 "ATTENDEE;CUTYPE=ROOM;CN=Room 1:mailto:room@resource.calendar.google.com\r\n"
+                 "DESCRIPTION:Coffee chat about the internship\\nBring CV")
+        found = feeds.parse_feed(calendar(event(extra=extra)), CHOICE, NOW)[0]
+        self.assertEqual(found["attendees"], [{"name": "Alex Ho", "email": "alex@nomello.com"}])
+        self.assertEqual(found["description"], "Coffee chat about the internship\nBring CV")
+
     def test_meetings_in_progress_stay_listed_until_they_end(self):
         live = calendar(event(uid="live", start="20261203T233000Z", end="20261204T003000Z"))
         self.assertEqual([e["title"] for e in feeds.parse_feed(live, CHOICE, NOW)], ["Planning"])
@@ -50,12 +60,15 @@ class FeedParserTests(unittest.TestCase):
         self.assertIsNone(google.meeting_link("http://meet.google.com/insecure"))
 
     def test_timed_event_is_normalized_and_full_title_retained(self):
-        source = calendar(event(extra="DESCRIPTION:Private detail that should not enter the event cache"))
+        source = calendar(event(extra="DESCRIPTION:" + "Agenda " * 600))
         result = feeds.parse_feed(source, CHOICE, NOW)
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["start"], "2026-12-05T10:00:00+00:00")
         self.assertEqual(result[0]["calendar_id"], "feed:test")
-        self.assertNotIn("Private detail", json.dumps(result))
+        # Only what meeting prep needs is cached: guests' names and emails, and a capped description.
+        self.assertEqual(set(result[0]), {"id", "title", "start", "end", "calendar_id", "calendar", "account",
+                                          "meeting_url", "attendees", "description"})
+        self.assertLessEqual(len(result[0]["description"]), 2000)
 
     def test_recurrence_exclusions_moved_and_cancelled_occurrences(self):
         master = event(extra="RRULE:FREQ=DAILY;COUNT=3\r\nEXDATE:20261206T100000Z")

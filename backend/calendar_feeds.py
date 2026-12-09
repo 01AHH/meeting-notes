@@ -11,7 +11,7 @@ import urllib.parse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "vendor"))
 from dateutil import rrule, tz
-from google_calendar import GoogleError, TokenVault, meeting_link, write_private, truth
+from google_calendar import GoogleError, TokenVault, meeting_link, plain_description, write_private, truth
 
 
 def validate_url(value):
@@ -164,7 +164,18 @@ def parse_feed(source, calendar, now=None):
             "end": end.astimezone(dt.timezone.utc).isoformat(timespec="seconds"),
             "calendar_id": calendar["id"], "calendar": calendar["title"], "account": "Calendar links",
             "meeting_url": meeting_link(value(event, "X-GOOGLE-CONFERENCE"), value(event, "URL"), text(value(event, "LOCATION")),
-                                        text(value(event, "DESCRIPTION")))})
+                                        text(value(event, "DESCRIPTION"))),
+            "attendees": attendees(event), "description": plain_description(text(value(event, "DESCRIPTION")))})
+
+    def attendees(event):
+        owner = calendar.get("owner_email", "").casefold()
+        people = []
+        for params, address in event.get("ATTENDEE", []):
+            email = re.sub(r"^mailto:", "", address, flags=re.IGNORECASE).strip()
+            if email.casefold() == owner or params.get("PARTSTAT", "").upper() == "DECLINED" or params.get("CUTYPE", "").upper() in ("RESOURCE", "ROOM"):
+                continue
+            people.append({"name": text(params.get("CN", "")).strip('"'), "email": email})
+        return people[:40]
 
     for uid, event in masters.items():
         if canceled(event): continue
