@@ -376,7 +376,7 @@ final class AppModel: ObservableObject {
         let when = note.calendar?.start.flatMap { ISO8601DateFormatter().date(from: $0) }
             .map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "soon"
         let prompt = """
-        Prepare me for my meeting "\(title)" (\(when)). Use the Meeting Notes tools: call upcoming_meetings to find it         (event_id \(note.calendar?.eventID ?? "unknown")) and see who's coming. Search the web for each guest and their company:         current role, background, what they're working on now, recent news. Then call save_meeting_prep with that event_id,         researched_by "\(assistant.rawValue)", and short Markdown: a "### Name" section per person with 3-6 bullets,         "### Worth asking" with 2-4 questions, and "**Sources:**" links. Only include what sources support, and say if         you can't identify someone.
+        Prepare me for my meeting "\(title)" (\(when)). Use the Meeting Notes tools: call upcoming_meetings to find it (event_id \(note.calendar?.eventID ?? "unknown")) and see who's coming. Search the web for each guest and their company: current role, background, what they're working on now, recent news. Then call save_meeting_prep with that event_id, researched_by "\(assistant.rawValue)", and short Markdown: a "### Name" section per person with 3-6 bullets, "### Worth asking" with 2-4 questions, and "**Sources:**" links. Only include what sources support, and say if you can't identify someone.
         """
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(prompt, forType: .string)

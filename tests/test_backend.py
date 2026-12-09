@@ -464,6 +464,13 @@ if __name__ == "__main__":
 
 
 class MeetingPrepTests(unittest.TestCase):
+
+    def test_invite_drops_call_boilerplate_and_email_only_guests_show_once(self):
+        import meeting_prep
+        text = meeting_prep.invite_text("Agenda: pricing for 2027\n\nJoin with Google Meet: https://meet.google.com/abc-defg-hij\n"
+                                        "Or dial: (AU) +61 3 0000 0000 PIN: 123#\nLearn more about Meet at: https://support.google.com/x")
+        self.assertEqual(text, "Agenda: pricing for 2027")
+        self.assertEqual(meeting_prep.invite_text("Join Zoom Meeting\nhttps://zoom.us/j/1\nMeeting ID: 1"), "")
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.config = {"MEETING_NOTES_DIR": self.folder.name + "/notes", "GOOGLE_STATE_DIR": self.folder.name,

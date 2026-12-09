@@ -112,6 +112,19 @@ def _when(value):
     return parsed.astimezone().strftime("%-d %b %Y") if parsed else ""
 
 
+# Dial-in and joining boilerplate that video tools add to invites: nothing to prepare from.
+CALL_BOILERPLATE = re.compile(
+    r"(meet\.google\.com|tel\.meet|zoom\.us|teams\.microsoft|webex\.com|join with google meet|or dial|"
+    r"more phone numbers|learn more about meet|join (zoom|the) meeting|meeting id|passcode|\bpin\b|"
+    r"dial[- ]in|one tap mobile|find your local number|microsoft teams|click here to join|^[-_=─━\s]+$)", re.I)
+
+
+def invite_text(description):
+    """The invite's own words, without call links and dial-in numbers."""
+    kept = [line for line in (description or "").splitlines() if not CALL_BOILERPLATE.search(line)]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+
+
 def local_brief(store, note, event):
     lines = []
     people = event.get("attendees") or []
@@ -120,11 +133,12 @@ def local_brief(store, note, event):
         for person in people:
             name, email = (person.get("name") or "").strip(), (person.get("email") or "").strip()
             company = _domain(email)
-            label = "**" + name + "** · " + email if name else "**" + email + "**"
+            label = "**" + name + "** · " + email if name and "@" not in name else "**" + (email or name) + "**"
             lines.append("- " + label + (" (" + company + ")" if company and company not in _own_domains(note, event) else ""))
         lines.append("")
-    if event.get("description"):
-        lines += ["### From the invite", "", event["description"].strip(), ""]
+    invite = invite_text(event.get("description"))
+    if invite:
+        lines += ["### From the invite", "", invite, ""]
     earlier = history(store, note, event)
     if earlier:
         lines += ["### Last time with them", ""]
